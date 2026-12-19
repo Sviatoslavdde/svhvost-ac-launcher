@@ -3449,10 +3449,10 @@ fn draw_tab_vector_icon(p: &egui::Painter, tab: ActiveTab, c: egui::Pos2, col: e
                 [egui::pos2(arc1.right() - 1.5, arc1.top()), egui::pos2(arc1.right(), arc1.center().y)],
                 stroke,
             );
-            p.circle_stroke(egui::pos2(c.x + 4.8, c.y - 2.6), 2.1, egui::Stroke::new(1.4, col));
+            p.circle_stroke(egui::pos2(c.x + 4.8, c.y - 2.6), 2.1, egui::Stroke::new(1.4_f32, col));
             p.line_segment(
                 [egui::pos2(c.x + 3.4, c.y + 2.2), egui::pos2(c.x + 7.5, c.y + 4.8)],
-                egui::Stroke::new(1.4, col),
+                egui::Stroke::new(1.4_f32, col),
             );
         }
         ActiveTab::Settings => {
@@ -3460,9 +3460,9 @@ fn draw_tab_vector_icon(p: &egui::Painter, tab: ActiveTab, c: egui::Pos2, col: e
             for i in 0..8 {
                 let a = (i as f32) * std::f32::consts::FRAC_PI_4;
                 let dir = egui::vec2(a.cos(), a.sin());
-                p.line_segment([c + dir * 5.0, c + dir * 7.8], egui::Stroke::new(2.2, col));
+                p.line_segment([c + dir * 5.0, c + dir * 7.8], egui::Stroke::new(2.2_f32, col));
             }
-            p.circle_stroke(c, 5.2, egui::Stroke::new(1.8, col));
+            p.circle_stroke(c, 5.2, egui::Stroke::new(1.8_f32, col));
             p.circle_filled(c, 1.9, col);
         }
     }

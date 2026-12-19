@@ -1000,7 +1000,7 @@ Weather: {weather_preset}
         "SlotSessionIds": street_racer_session_ids,
         "NamePrefix": "Street Racer",
         "MinSpeedKph": 135.0,
-        "MaxSpeedKph": 268.0,
+        "MaxSpeedKph": 260.0,
         "RespawnBehindMeters": 130.0,
         "MaxBehindMeters": 235.0,
         "MaxAheadMeters": 380.0,

@@ -23,7 +23,7 @@ public sealed class StreetRacersSettings
     public List<int> SlotSessionIds { get; set; } = [];
     public string NamePrefix { get; set; } = "Street Racer";
     public float MinSpeedKph { get; set; } = 135f;
-    public float MaxSpeedKph { get; set; } = 268f;
+    public float MaxSpeedKph { get; set; } = 260f;
     public float RespawnBehindMeters { get; set; } = 130f;
     public float MaxBehindMeters { get; set; } = 235f;
     public float MaxAheadMeters { get; set; } = 380f;
@@ -347,7 +347,7 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                 PrimaryLane = new LaneCursor(_spline!),
                 TargetLane = new LaneCursor(_spline!),
                 PaceBiasMs = ((idx % 5) - 1.5f) * 2.2f,
-                Aggression = 0.92f + (idx % 4) * 0.11f,
+                Aggression = 0.88f + (idx % 4) * 0.08f,
                 DriveMode = idx % 2 == 0 ? RacerDriveMode.FullPull : RacerDriveMode.Sprint,
                 ModeTimerSec = 2.0f + idx * 0.55f,
                 ModeBoostMs = 15f + (idx % 3) * 5.5f,
@@ -528,11 +528,11 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         r.TargetLane.ResetTo(spawnPt);
         r.ChangingLane = false;
         r.LaneBlend = 1f;
-        r.CurrentSpeedMs = Math.Clamp(playerSpeedMs + 18f + Random.Shared.NextSingle() * 9f, _settings.MinSpeedKph / 3.6f, _settings.MaxSpeedKph / 3.6f);
+        r.CurrentSpeedMs = Math.Clamp(playerSpeedMs + 14f + Random.Shared.NextSingle() * 6f, _settings.MinSpeedKph / 3.6f, _settings.MaxSpeedKph / 3.6f);
         r.DriveMode = RacerDriveMode.FullPull;
         r.ModeTimerSec = 2.8f + Random.Shared.NextSingle() * 2.2f;
-        r.ModeBoostMs = 18f + Random.Shared.NextSingle() * 14f;
-        r.WeaveCooldownSec = 0.75f + (r.CrewIndex % 4) * 0.25f;
+        r.ModeBoostMs = 15f + Random.Shared.NextSingle() * 10f;
+        r.WeaveCooldownSec = 1.6f + (r.CrewIndex % 4) * 0.45f;
         r.RespawnCooldownSec = 2.5f;
         r.IndicatorTimerSec = 0f;
         r.IndicatorFlag = 0;
@@ -675,7 +675,7 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                         continue;
 
                     float nClear = MeasurePointClearance(nPos, nFwd, nRight, r, anchor);
-                    float weaveBonus = (r.WeaveCooldownSec <= 0f && nClear > 44f) ? 14f + Random.Shared.NextSingle() * 26f : 0f;
+                    float weaveBonus = (r.WeaveCooldownSec <= 0f && nClear > 56f) ? 10f + Random.Shared.NextSingle() * 14f : 0f;
                     float score = nClear + weaveBonus;
 
                     if (score > bestScore)
@@ -691,53 +691,53 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                     bool goingRight = Vector3.Dot(relToTarget, activeRight) > 0f;
                     r.ChangingLane = true;
                     r.LaneBlend = 0f;
-                    // Quick aggressive street-racer lane cut (0.78 - 1.08s normal, 0.68s urgent)
+                    // Smooth, weighty highway lane change (1.30 - 1.65s normal, 1.08s urgent)
                     r.LaneChangeDurationSec = urgentBlock
-                        ? 0.68f
-                        : (0.78f + Random.Shared.NextSingle() * 0.30f);
+                        ? 1.08f
+                        : (1.30f + Random.Shared.NextSingle() * 0.35f);
                     r.IndicatorFlag = goingRight ? CarStatusFlags.IndicateRight : CarStatusFlags.IndicateLeft;
                     r.IndicatorTimerSec = r.LaneChangeDurationSec;
                     r.WeaveCooldownSec = urgentBlock
-                        ? 0.55f
-                        : (0.75f + Random.Shared.NextSingle() * 0.85f);
+                        ? 1.15f
+                        : (1.85f + Random.Shared.NextSingle() * 1.40f);
                 }
                 else if (r.WeaveCooldownSec <= 0f)
                 {
-                    r.WeaveCooldownSec = 0.55f;
+                    r.WeaveCooldownSec = 1.05f;
                 }
             }
         }
 
-        // Dynamic throttle / braking with realistic high-speed torque taper
+        // Progressive throttle / braking with realistic street-car inertia
         bool braking = false;
         if (urgentBlock)
         {
-            desiredSpeedMs = Math.Min(desiredSpeedMs, Math.Max(18f, aheadClearance * 1.35f));
+            desiredSpeedMs = Math.Min(desiredSpeedMs, Math.Max(18f, aheadClearance * 1.3f));
             braking = desiredSpeedMs < r.CurrentSpeedMs - 2f;
         }
         else if (blockedAhead && !r.ChangingLane)
         {
-            desiredSpeedMs = Math.Min(desiredSpeedMs, Math.Max(26f, aheadClearance * 1.0f));
+            desiredSpeedMs = Math.Min(desiredSpeedMs, Math.Max(26f, aheadClearance * 0.95f));
             braking = desiredSpeedMs < r.CurrentSpeedMs - 3f;
         }
 
         byte gas;
         if (braking)
         {
-            r.CurrentSpeedMs = Math.Max(desiredSpeedMs, r.CurrentSpeedMs - 22.0f * dt);
+            r.CurrentSpeedMs = Math.Max(desiredSpeedMs, r.CurrentSpeedMs - 11.5f * dt);
             gas = 0;
         }
         else if (desiredSpeedMs > r.CurrentSpeedMs + 0.4f)
         {
-            // High-HP tuned JDM pull: ~16.5 m/s^2 at mid-speed, tapering cleanly near 265 km/h
+            // Progressive tuned street-car pull (~6-9 m/s^2 mid-speed, tapering cleanly near 260 km/h)
             float speedRatio = Math.Clamp(r.CurrentSpeedMs / MathF.Max(45f, maxMs), 0f, 1f);
-            float accelRate = (16.5f - 6.0f * speedRatio) * r.Aggression;
+            float accelRate = (8.4f - 3.6f * speedRatio) * r.Aggression;
             r.CurrentSpeedMs = Math.Min(desiredSpeedMs, r.CurrentSpeedMs + accelRate * dt);
             gas = 255;
         }
         else
         {
-            float liftRate = r.DriveMode == RacerDriveMode.LiftOff ? 9.5f : 5.5f;
+            float liftRate = r.DriveMode == RacerDriveMode.LiftOff ? 5.0f : 3.2f;
             r.CurrentSpeedMs = Math.Max(desiredSpeedMs, r.CurrentSpeedMs - liftRate * dt);
             gas = r.DriveMode == RacerDriveMode.LiftOff ? (byte)85 : (byte)200;
         }
@@ -784,7 +784,7 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
             }
             else
             {
-                r.LaneBlend += dt / MathF.Max(0.55f, r.LaneChangeDurationSec);
+                r.LaneBlend += dt / MathF.Max(0.95f, r.LaneChangeDurationSec);
                 if (r.LaneBlend >= 1f)
                 {
                     // Finished lane change cleanly: swap cursors for bit-exact C1 continuity!
@@ -832,10 +832,10 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         // Smooth heading direction from actual motion vector blended with Catmull-Rom road tangent (ZERO yaw snaps!)
         Vector3 moveDelta = targetPos - prevPos;
         Vector3 rawHeading = moveDelta.LengthSquared() > 0.0025f
-            ? SafeNormalize(Vector3.Lerp(roadTangent, SafeNormalize(moveDelta), 0.72f))
+            ? SafeNormalize(Vector3.Lerp(roadTangent, SafeNormalize(moveDelta), 0.48f))
             : roadTangent;
 
-        float headSmooth = Math.Clamp(dt * 8.5f, 0f, 1f);
+        float headSmooth = Math.Clamp(dt * 5.2f, 0f, 1f);
         r.SmoothHeading = SafeNormalize(Vector3.Lerp(r.SmoothHeading, rawHeading, headSmooth));
         r.SmoothCamber += (roadCamber - r.SmoothCamber) * headSmooth;
         r.SmoothPos = targetPos;
@@ -846,7 +846,7 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         {
             float dirSign = r.IndicatorFlag == CarStatusFlags.IndicateRight ? 1f : -1f;
             float arch = MathF.Sin(r.LaneBlend * MathF.PI);
-            targetSteer = dirSign * arch * 10f;
+            targetSteer = dirSign * arch * 6.5f;
         }
         r.SmoothSteer += (targetSteer - r.SmoothSteer) * headSmooth;
 
@@ -1025,13 +1025,13 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         {
             var rel = _trafficStates[i].Status.Position - candidatePos;
             if (MathF.Abs(rel.Y) > 3.5f) continue;
-            if (MathF.Abs(Vector3.Dot(rel, fwd)) < 7.0f && MathF.Abs(Vector3.Dot(rel, right)) < 2.1f)
+            if (MathF.Abs(Vector3.Dot(rel, fwd)) < 7.8f && MathF.Abs(Vector3.Dot(rel, right)) < 2.15f)
                 return false;
         }
 
         {
             var rel = anchor.Status.Position - candidatePos;
-            if (MathF.Abs(rel.Y) <= 3.5f && MathF.Abs(Vector3.Dot(rel, fwd)) < 8.2f && MathF.Abs(Vector3.Dot(rel, right)) < 2.3f)
+            if (MathF.Abs(rel.Y) <= 3.5f && MathF.Abs(Vector3.Dot(rel, fwd)) < 9.0f && MathF.Abs(Vector3.Dot(rel, right)) < 2.35f)
                 return false;
         }
 
@@ -1041,7 +1041,7 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
             if (other == self || !other.Spawned) continue;
             var rel = other.SmoothPos - candidatePos;
             if (MathF.Abs(rel.Y) > 3.5f) continue;
-            if (MathF.Abs(Vector3.Dot(rel, fwd)) < 6.8f && MathF.Abs(Vector3.Dot(rel, right)) < 2.15f)
+            if (MathF.Abs(Vector3.Dot(rel, fwd)) < 7.6f && MathF.Abs(Vector3.Dot(rel, right)) < 2.2f)
                 return false;
         }
 

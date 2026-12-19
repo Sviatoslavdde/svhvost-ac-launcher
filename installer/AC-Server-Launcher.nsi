@@ -20,7 +20,7 @@ ManifestDPIAware true
 
 ; Welcome page
 !define MUI_WELCOMEPAGE_TITLE "Welcome to AC Server Launcher Setup"
-!define MUI_WELCOMEPAGE_TEXT "Setup will guide you through the installation of AC Server Launcher 0.5.0.$\r$\n$\r$\nFeatures included:$\r$\n- Compact icon-rail UI with clear page headers$\r$\n- Aggressive accelerating weaving Street Racers (up to 268 km/h)$\r$\n- Built-in GitHub auto-updater (1-click update & restart)$\r$\n- Instant startup with async content scan & Win32 APIs$\r$\n- Shutoko Traffic + presets up to 3000 cars (Low-AI)$\r$\n- Drag & Drop mod installer & No Hesi / Photo Mode rules$\r$\n$\r$\nClick Next to continue."
+!define MUI_WELCOMEPAGE_TEXT "Setup will guide you through the installation of AC Server Launcher 0.5.1.$\r$\n$\r$\nFeatures included:$\r$\n- Compact icon-rail UI with clear page headers$\r$\n- Smooth accelerating weaving Street Racers (up to 260 km/h)$\r$\n- Built-in GitHub auto-updater (1-click update & restart)$\r$\n- Instant startup with async content scan & Win32 APIs$\r$\n- Shutoko Traffic + presets up to 3000 cars (Low-AI)$\r$\n- Drag & Drop mod installer & No Hesi / Photo Mode rules$\r$\n$\r$\nClick Next to continue."
 !insertmacro MUI_PAGE_WELCOME
 
 ; Components page
@@ -45,11 +45,11 @@ ManifestDPIAware true
 !insertmacro MUI_LANGUAGE "English"
 
 ; Version info
-VIProductVersion "0.5.0.0"
+VIProductVersion "0.5.1.0"
 VIAddVersionKey "ProductName" "AC Server Launcher"
 VIAddVersionKey "FileDescription" "AC Server Launcher Setup"
-VIAddVersionKey "ProductVersion" "0.5.0"
-VIAddVersionKey "FileVersion" "0.5.0"
+VIAddVersionKey "ProductVersion" "0.5.1"
+VIAddVersionKey "FileVersion" "0.5.1"
 VIAddVersionKey "LegalCopyright" "AC Server Launcher"
 
 Section "AC Server Launcher (required)" SecMain
@@ -60,7 +60,7 @@ Section "AC Server Launcher (required)" SecMain
     ; Save install path and create standard Add/Remove Programs entry
     WriteRegStr HKCU "Software\ACServerLauncher" "InstallDir" "$INSTDIR"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ACServerLauncher" "DisplayName" "AC Server Launcher"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ACServerLauncher" "DisplayVersion" "0.5.0"
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ACServerLauncher" "DisplayVersion" "0.5.1"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ACServerLauncher" "DisplayIcon" "$INSTDIR\ac-server-launcher.exe"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ACServerLauncher" "UninstallString" "$\"$INSTDIR\Uninstall.exe$\""
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ACServerLauncher" "InstallLocation" "$INSTDIR"

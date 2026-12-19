@@ -29,6 +29,11 @@ use crate::traffic_packs::{
     apply_shutoko_exclusive_preset, apply_traffic_pack_to_profile, check_shutoko_traffic_installed,
     summarize_traffic_roles, ShutokoInstallStatus, TrafficPackKind,
 };
+use crate::updater::{
+    check_for_updates_async, cleanup_old_update_artifacts, new_update_state,
+    start_download_and_apply_update, SharedUpdateState, UpdatePhase, CURRENT_VERSION,
+    RELEASES_PAGE_URL,
+};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -117,6 +122,8 @@ pub struct AcLauncherApp {
     scanning_ac: Arc<AtomicBool>,
     pending_dotnet: Arc<Mutex<Option<Option<String>>>>,
     auto_ip_synced: bool,
+    update_state: SharedUpdateState,
+    restart_requested: bool,
 }
 
 impl AcLauncherApp {
@@ -158,6 +165,12 @@ impl AcLauncherApp {
             });
         }
 
+        let just_updated = cleanup_old_update_artifacts();
+        let update_state = new_update_state();
+        if profile.auto_check_updates {
+            check_for_updates_async(Arc::clone(&update_state), cc.egui_ctx.clone(), false);
+        }
+
         let auto_ip_synced = !profile.photo_friends.public_ip.trim().is_empty()
             && profile.photo_friends.public_ip.trim() != "127.0.0.1";
 
@@ -174,7 +187,11 @@ impl AcLauncherApp {
             manual_car_id: String::new(),
             runner: ServerRunner::new(),
             script_server: ScriptHttpServer::new(),
-            status_banner: None,
+            status_banner: if just_updated {
+                Some((format!("Updated to v{}.", CURRENT_VERSION), false))
+            } else {
+                None
+            },
             last_exported_pack: None,
             download_state: new_download_state(),
             direct_mod_url: String::new(),
@@ -193,6 +210,8 @@ impl AcLauncherApp {
             scanning_ac,
             pending_dotnet,
             auto_ip_synced,
+            update_state,
+            restart_requested: false,
         };
 
         // Scan AC tracks & cars asynchronously so the window opens immediately.
@@ -549,6 +568,194 @@ impl AcLauncherApp {
         if !last_msg.is_empty() {
             self.set_status(last_msg, any_error);
         }
+    }
+
+    fn poll_updates(&mut self, ctx: &egui::Context) {
+        let (toast, should_restart) = if let Ok(mut u) = self.update_state.lock() {
+            (
+                u.pending_toast.take(),
+                u.phase == UpdatePhase::ReadyToRestart,
+            )
+        } else {
+            (None, false)
+        };
+        if let Some((msg, is_err)) = toast {
+            self.set_status(msg, is_err);
+        }
+        if should_restart && !self.restart_requested {
+            self.restart_requested = true;
+            let _ = save_last_profile(&self.profile);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn draw_update_banner(&mut self, ui: &mut egui::Ui) {
+        let snap = self.update_state.lock().map(|g| g.clone()).ok();
+        let Some(upd) = snap else {
+            return;
+        };
+        match upd.phase {
+            UpdatePhase::Available => {
+                let Some(info) = upd.latest else {
+                    return;
+                };
+                tinted_banner(ui, ACCENT_SOFT, ACCENT, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        status_pill(ui, &format!("v{}", info.version), TEXT_PRIMARY, ACCENT);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Update available on GitHub (installed: v{})",
+                                CURRENT_VERSION
+                            ))
+                            .size(12.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(secondary_button("Release Notes", 26.0)).clicked() {
+                                Self::open_uri(&info.html_url);
+                            }
+                            if ui
+                                .add(primary_button(
+                                    "Update & Restart",
+                                    ACCENT,
+                                    egui::vec2(128.0, 26.0),
+                                ))
+                                .clicked()
+                            {
+                                let _ = save_last_profile(&self.profile);
+                                start_download_and_apply_update(
+                                    info.clone(),
+                                    Arc::clone(&self.update_state),
+                                    ui.ctx().clone(),
+                                );
+                            }
+                        });
+                    });
+                });
+                ui.add_space(10.0);
+            }
+            UpdatePhase::Downloading => {
+                tinted_banner(ui, ACCENT_SOFT, ACCENT, |ui| {
+                    let mb_done = upd.downloaded_bytes as f64 / (1024.0 * 1024.0);
+                    let label = if let Some(total) = upd.total_bytes {
+                        let mb_total = total as f64 / (1024.0 * 1024.0);
+                        format!("{}  ({:.1} / {:.1} MB)", upd.status_text, mb_done, mb_total)
+                    } else {
+                        format!("{}  ({:.1} MB)", upd.status_text, mb_done)
+                    };
+                    ui.label(egui::RichText::new(label).size(12.5).color(TEXT_PRIMARY));
+                    ui.add_space(4.0);
+                    if let Some(total) = upd.total_bytes {
+                        if total > 0 {
+                            let frac = (upd.downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0);
+                            ui.add(egui::ProgressBar::new(frac).fill(ACCENT).show_percentage());
+                            return;
+                        }
+                    }
+                    ui.add(egui::ProgressBar::new(0.4).fill(ACCENT).animate(true));
+                });
+                ui.add_space(10.0);
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_updates_card(&mut self, ui: &mut egui::Ui) {
+        let upd = self
+            .update_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        card_frame(ui, Some("Updates (GitHub)"), |ui| {
+            settings_row(ui, "Current Version", |ui| {
+                let (pill_text, pill_fg, pill_bg) = match &upd.phase {
+                    UpdatePhase::Checking => ("Checking...", ACCENT, ACCENT_SOFT),
+                    UpdatePhase::UpToDate => ("Up to date", GREEN, GREEN_SOFT),
+                    UpdatePhase::Available => (
+                        "Update available",
+                        ACCENT,
+                        ACCENT_SOFT,
+                    ),
+                    UpdatePhase::Downloading => ("Downloading...", ACCENT, ACCENT_SOFT),
+                    UpdatePhase::ReadyToRestart => ("Restarting...", GREEN, GREEN_SOFT),
+                    UpdatePhase::Offline => ("Offline", TEXT_MUTED, BG_CONTROL),
+                    UpdatePhase::Error(_) => ("Check failed", RED, RED_SOFT),
+                    UpdatePhase::Idle => ("Installed", TEXT_SECONDARY, BG_CONTROL),
+                };
+                status_pill(ui, pill_text, pill_fg, pill_bg);
+                ui.label(
+                    egui::RichText::new(format!("v{}  |  {}", CURRENT_VERSION, upd.status_text))
+                        .size(12.5)
+                        .color(TEXT_PRIMARY),
+                );
+            });
+            row_divider(ui);
+            settings_row(ui, "GitHub Releases", |ui| {
+                let busy = matches!(upd.phase, UpdatePhase::Checking | UpdatePhase::Downloading);
+                if ui
+                    .add_enabled(
+                        !busy,
+                        secondary_button("Check for Updates", 26.0),
+                    )
+                    .clicked()
+                {
+                    check_for_updates_async(
+                        Arc::clone(&self.update_state),
+                        ui.ctx().clone(),
+                        true,
+                    );
+                }
+                if upd.phase == UpdatePhase::Available {
+                    if let Some(info) = upd.latest.clone() {
+                        if ui
+                            .add(primary_button(
+                                &format!("Update to v{}", info.version),
+                                ACCENT,
+                                egui::vec2(138.0, 26.0),
+                            ))
+                            .clicked()
+                        {
+                            let _ = save_last_profile(&self.profile);
+                            start_download_and_apply_update(
+                                info,
+                                Arc::clone(&self.update_state),
+                                ui.ctx().clone(),
+                            );
+                        }
+                    }
+                }
+                if ui.add(secondary_button("Releases Page", 26.0)).clicked() {
+                    let url = upd
+                        .latest
+                        .as_ref()
+                        .map(|i| i.html_url.as_str())
+                        .unwrap_or(RELEASES_PAGE_URL);
+                    Self::open_uri(url);
+                }
+            });
+            if upd.phase == UpdatePhase::Downloading {
+                ui.add_space(6.0);
+                if let Some(total) = upd.total_bytes {
+                    if total > 0 {
+                        let frac = (upd.downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0);
+                        ui.add(egui::ProgressBar::new(frac).fill(ACCENT).show_percentage());
+                    } else {
+                        ui.add(egui::ProgressBar::new(0.4).fill(ACCENT).animate(true));
+                    }
+                } else {
+                    ui.add(egui::ProgressBar::new(0.4).fill(ACCENT).animate(true));
+                }
+            }
+            row_divider(ui);
+            settings_row(ui, "Auto-Check", |ui| {
+                ui.checkbox(
+                    &mut self.profile.auto_check_updates,
+                    "Check GitHub for updates on startup",
+                );
+            });
+        });
     }
 
     fn poll_downloads(&mut self) {
@@ -936,14 +1143,36 @@ impl AcLauncherApp {
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "~{:.0}% CPU  |  ~{} MB RAM",
-                            load.cpu_pct, load.ram_mb
-                        ))
-                        .size(11.0)
-                        .color(if load.is_safe { TEXT_MUTED } else { AMBER }),
-                    );
+                    let avail_ver = self.update_state.lock().ok().and_then(|u| {
+                        if u.phase == UpdatePhase::Available {
+                            u.latest.as_ref().map(|i| i.version.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "v{}  |  ~{:.0}% CPU  |  ~{} MB",
+                                CURRENT_VERSION, load.cpu_pct, load.ram_mb
+                            ))
+                            .size(11.0)
+                            .color(if load.is_safe { TEXT_MUTED } else { AMBER }),
+                        );
+                    });
+                    if let Some(ver) = avail_ver {
+                        ui.add_space(4.0);
+                        if ui
+                            .add(primary_button(
+                                &format!("Update v{} available", ver),
+                                ACCENT,
+                                egui::vec2(ui.available_width(), 28.0),
+                            ))
+                            .clicked()
+                        {
+                            self.active_tab = ActiveTab::Settings;
+                        }
+                    }
                     ui.add_space(10.0);
 
                     if running {
@@ -1120,6 +1349,7 @@ impl AcLauncherApp {
                 "Configure track, rules, traffic, and street racers in one place.",
             );
 
+            self.draw_update_banner(ui);
             self.draw_active_download_strip(ui);
 
             // First-run setup prompts (only shown when missing)
@@ -1877,6 +2107,7 @@ impl AcLauncherApp {
                 "Select tracks, manage AI splines, and configure Shutoko traffic & weaving street racers.",
             );
 
+            self.draw_update_banner(ui);
             self.draw_active_download_strip(ui);
 
             // Shutoko Hub Card
@@ -2517,6 +2748,7 @@ impl AcLauncherApp {
                 "Paths, server ports, profiles, and advanced CSP options.",
             );
 
+            self.draw_update_banner(ui);
             self.draw_active_download_strip(ui);
 
             card_frame(ui, Some("Paths & Runtime"), |ui| {
@@ -2567,6 +2799,9 @@ impl AcLauncherApp {
                     );
                 });
             });
+
+            ui.add_space(12.0);
+            self.draw_updates_card(ui);
 
             ui.add_space(12.0);
             self.draw_recommended_for_pc_card(ui);
@@ -2899,6 +3134,7 @@ impl AcLauncherApp {
 impl eframe::App for AcLauncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background_startup();
+        self.poll_updates(ctx);
         self.poll_downloads();
 
         let dropped_paths: Vec<PathBuf> = ctx.input(|i| {

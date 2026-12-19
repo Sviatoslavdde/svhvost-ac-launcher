@@ -386,6 +386,9 @@ pub struct ServerProfile {
     /// Run AssettoServer.exe at Below Normal priority so Assetto Corsa keeps frame pacing priority.
     #[serde(default = "default_true")]
     pub lower_server_priority: bool,
+    /// Check GitHub Releases in the background when the launcher opens.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 
     // Track
     pub track_id: String,
@@ -429,6 +432,7 @@ impl Default for ServerProfile {
             loop_mode: true,
             pin_to_efficiency_cores: true,
             lower_server_priority: true,
+            auto_check_updates: true,
             track_id: "shuto_revival_project_beta".into(),
             track_layout: "shibaura_pa".into(),
             abs_allowed: 2,

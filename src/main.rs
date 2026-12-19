@@ -13,6 +13,7 @@ mod scanner;
 mod spline_builder;
 mod traffic_packs;
 mod ui;
+mod updater;
 
 use eframe::egui;
 

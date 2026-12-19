@@ -72,7 +72,7 @@ fn refresh_public_ip_async(shared: SharedNetworkInfo, ctx: Option<eframe::egui::
     }
     thread::spawn(move || {
         let agent: ureq::Agent = ureq::Agent::config_builder()
-            .user_agent("AC-Server-Launcher/0.3")
+            .user_agent("AC-Server-Launcher/0.4")
             .timeout_global(Some(std::time::Duration::from_secs(5)))
             .build()
             .into();

@@ -192,20 +192,107 @@ end
 
 /// Lightweight embedded HTTP micro-server that serves `nohesi_overtake.lua`
 /// to every connecting CSP client via `http://{ServerIP}:<port>/nohesi_overtake.lua`.
-/// Native CSP Online Lua script rendering flashing red/blue emergency lightbars
-/// on active pursuing "Police Unit" and undercover "Phantom" cars, plus a compact pursuit alert pill.
-pub const POLICE_LIGHTS_LUA: &str = r#"-- AC Server Launcher: Police & Undercover Phantom Red/Blue Emergency Strobes (CSP Online Lua)
+/// Synthesize a crisp seamless 4.0s looping police siren (22050 Hz, 16-bit mono PCM WAV)
+/// alternating between classic highway patrol Wail and Yelp sweeps with subtle harmonics.
+pub fn generate_police_siren_wav() -> Vec<u8> {
+    let sample_rate: u32 = 22_050;
+    let duration_sec: f32 = 4.0;
+    let num_samples = (sample_rate as f32 * duration_sec) as usize;
+    let data_bytes = (num_samples * 2) as u32;
+
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    // RIFF header
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    // fmt chunk
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // AudioFormat = PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // ByteRate
+    out.extend_from_slice(&2u16.to_le_bytes()); // BlockAlign
+    out.extend_from_slice(&16u16.to_le_bytes()); // BitsPerSample
+    // data chunk
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+
+    let mut phase: f32 = 0.0;
+    let two_pi = std::f32::consts::TAU;
+    let inv_sr = 1.0 / sample_rate as f32;
+
+    for i in 0..num_samples {
+        let t = i as f32 * inv_sr;
+        // First 2.5s: classic slow highway Wail (620..1280 Hz).
+        // Last 1.5s: urgent double-sweep Yelp (680..1460 Hz).
+        let freq = if t < 2.5 {
+            let p = t / 2.5;
+            let sweep = 0.5 - 0.5 * (p * two_pi).cos();
+            620.0 + sweep * 660.0
+        } else {
+            let p = (t - 2.5) / 1.5;
+            let sweep = 0.5 - 0.5 * (p * 3.0 * two_pi).cos();
+            680.0 + sweep * 780.0
+        };
+
+        phase += two_pi * freq * inv_sr;
+        if phase > two_pi {
+            phase -= two_pi;
+        }
+
+        // Rich cruiser horn timbre (fundamental + 2nd + 3rd harmonics, gently soft-clipped)
+        let raw = phase.sin() * 0.62 + (phase * 2.0).sin() * 0.24 + (phase * 3.0).sin() * 0.14;
+        let driven = (raw * 1.35).tanh();
+
+        // Tiny crossfade at loop seam so looping has zero click
+        let fade_samples = 160usize;
+        let env = if i < fade_samples {
+            i as f32 / fade_samples as f32
+        } else if i >= num_samples - fade_samples {
+            (num_samples - 1 - i) as f32 / fade_samples as f32
+        } else {
+            1.0
+        };
+
+        let pcm = (driven * env * 0.65 * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        out.extend_from_slice(&pcm.to_le_bytes());
+    }
+
+    out
+}
+
+/// Native CSP Online Lua script rendering:
+/// - Immersive screen-edge red/blue double-flash strobe reflections (NO top text banner!)
+/// - 3D red/blue rooftop & grille emergency LED bar on active pursuing Police & Phantom units
+/// - Proximity-scaled looping siren audio fetched from `/siren.wav` via `ui.MediaPlayer()`
+pub const POLICE_LIGHTS_LUA: &str = r#"-- AC Server Launcher: Police & Phantom Red/Blue Edge Strobes + Siren Audio (CSP Online Lua)
+local SIREN_URL = '__SIREN_URL__'
 local simTime = 0
-local activeUnitName = nil
 local activeUnitDist = 9999
-local activeIsPhantom = false
+local activeRelSpeed = 0
+local sirenPlayer = nil
+local sirenStarted = false
 
 local function isLawCar(idx)
     local name = ac.getDriverName(idx)
-    if not name or #name == 0 then return false, false, '' end
-    if name:sub(1, 11) == 'Police Unit' then return true, false, name end
-    if name:sub(1, 7) == 'Phantom' then return true, true, name end
-    return false, false, name
+    if not name or #name == 0 then return false end
+    return name:sub(1, 11) == 'Police Unit' or name:sub(1, 7) == 'Phantom'
+end
+
+local function ensureSiren()
+    if sirenPlayer or not ui or not ui.MediaPlayer then return end
+    local ok, mp = pcall(function()
+        local p = ui.MediaPlayer()
+        p:setSource(SIREN_URL)
+        p:setLooping(true)
+        p:setAutoPlay(false)
+        p:setVolume(0)
+        return p
+    end)
+    if ok and mp then
+        sirenPlayer = mp
+    end
 end
 
 function script.update(dt)
@@ -213,56 +300,96 @@ function script.update(dt)
     local sim = ac.getSim()
     local player = ac.getCar(0)
     if not sim or not player then
-        activeUnitName = nil
+        activeUnitDist = 9999
         return
     end
-    local bestDist = 190
-    local foundName = nil
-    local foundPhantom = false
+
+    local bestDist = 170
+    local relSpd = 0
     for i = 1, (sim.carsCount or 0) - 1 do
-        local isLaw, isPhantom, dName = isLawCar(i)
-        if isLaw then
+        if isLawCar(i) then
             local car = ac.getCar(i)
             if car and car.isActive and car.hazardLights then
                 local dist = car.position:distance(player.position)
                 if dist < bestDist then
                     bestDist = dist
-                    foundName = dName
-                    foundPhantom = isPhantom
+                    relSpd = ((car.speedKmh or 0) - (player.speedKmh or 0)) / 3.6
                 end
             end
         end
     end
-    activeUnitName = foundName
     activeUnitDist = bestDist
-    activeIsPhantom = foundPhantom
+    activeRelSpeed = relSpd
+
+    -- Proximity-scaled looping siren audio
+    if activeUnitDist < 165 then
+        ensureSiren()
+        if sirenPlayer then
+            local t = math.max(0, math.min(1, 1.0 - activeUnitDist / 165.0))
+            local vol = (t ^ 1.35) * 0.55
+            pcall(function()
+                sirenPlayer:setVolume(vol)
+                if sirenPlayer.setPitch then
+                    local pitch = math.max(0.92, math.min(1.10, 1.0 + activeRelSpeed * 0.0025))
+                    sirenPlayer:setPitch(pitch)
+                end
+                if not sirenStarted then
+                    sirenPlayer:play()
+                    sirenStarted = true
+                end
+            end)
+        end
+    elseif sirenPlayer and sirenStarted then
+        pcall(function()
+            sirenPlayer:setVolume(0)
+            sirenPlayer:pause()
+        end)
+        sirenStarted = false
+    end
 end
 
 function script.draw3D()
     local sim = ac.getSim()
     if not sim or not render then return end
-    local phase = (math.floor(simTime * 11) % 2) == 0
-    local redCol = rgbm(18, 0.15, 0.15, 0.95)
-    local blueCol = rgbm(0.15, 0.55, 18, 0.95)
+    local cycle = simTime % 0.88
+    local redOn = (cycle < 0.09) or (cycle >= 0.16 and cycle < 0.25)
+    local blueOn = (cycle >= 0.44 and cycle < 0.53) or (cycle >= 0.60 and cycle < 0.69)
+
+    local redBright = rgbm(22, 0.1, 0.14, 0.96)
+    local redDim = rgbm(2.5, 0.05, 0.06, 0.55)
+    local blueBright = rgbm(0.1, 0.45, 22, 0.96)
+    local blueDim = rgbm(0.05, 0.15, 2.5, 0.55)
+
     for i = 1, (sim.carsCount or 0) - 1 do
-        local isLaw, _, _ = isLawCar(i)
-        if isLaw then
+        if isLawCar(i) then
             local car = ac.getCar(i)
             if car and car.isActive and car.hazardLights and car.position and car.up and car.side then
                 local roof = car.position + car.up * 1.48
-                local leftPos = roof - car.side * 0.36
-                local rightPos = roof + car.side * 0.36
+                local rOuter = roof - car.side * 0.46
+                local rInner = roof - car.side * 0.18
+                local bInner = roof + car.side * 0.18
+                local bOuter = roof + car.side * 0.46
+                local rCol = redOn and redBright or redDim
+                local bCol = blueOn and blueBright or blueDim
+                local rSize = redOn and 0.34 or 0.14
+                local bSize = blueOn and 0.34 or 0.14
+
                 pcall(function()
                     if render.setBlendMode and render.BlendMode then
                         render.setBlendMode(render.BlendMode.AlphaBlend)
                     end
                     if render.debugPoint then
-                        if phase then
-                            render.debugPoint(leftPos, 0.36, redCol)
-                            render.debugPoint(rightPos, 0.18, blueCol)
-                        else
-                            render.debugPoint(leftPos, 0.18, redCol)
-                            render.debugPoint(rightPos, 0.36, blueCol)
+                        render.debugPoint(rOuter, rSize, rCol)
+                        render.debugPoint(rInner, rSize * 0.82, rCol)
+                        render.debugPoint(bInner, bSize * 0.82, bCol)
+                        render.debugPoint(bOuter, bSize, bCol)
+                        if car.look then
+                            local grille = car.position + car.up * 0.62 + car.look * 1.95
+                            if redOn then
+                                render.debugPoint(grille - car.side * 0.32, 0.24, redBright)
+                            elseif blueOn then
+                                render.debugPoint(grille + car.side * 0.32, 0.24, blueBright)
+                            end
                         end
                     end
                 end)
@@ -272,22 +399,70 @@ function script.draw3D()
 end
 
 function script.drawUI()
-    if not activeUnitName then return end
+    if activeUnitDist >= 165 then return end
     local sim = ac.getSim()
     if not sim then return end
     local w = sim.windowWidth or 1920
-    local cx = w * 0.5
-    local flashRed = (math.floor(simTime * 8) % 2) == 0
-    local accent = flashRed and rgbm(0.95, 0.18, 0.22, 0.95) or rgbm(0.18, 0.52, 1.0, 0.95)
-    local x1 = cx - 150
-    local x2 = cx + 150
-    ui.drawRectFilled(vec2(x1, 18), vec2(x2, 54), rgbm(0.05, 0.05, 0.07, 0.86), 8)
-    ui.drawRect(vec2(x1, 18), vec2(x2, 54), accent, 8, ui.CornerFlags.All, 2)
-    local title = activeIsPhantom and 'PHANTOM INTERCEPT' or 'POLICE PURSUIT'
-    ui.pushDWriteFont('Segoe UI')
-    ui.setCursor(vec2(x1 + 14, 24))
-    ui.dwriteText(string.format('%s  •  %s  (%dm)', title, activeUnitName, math.floor(activeUnitDist)), 13, accent)
-    ui.popDWriteFont()
+    local h = sim.windowHeight or 1080
+
+    -- Smooth proximity falloff (vivid near bumper, soft atmospheric glint at 130m+)
+    local t = math.max(0, math.min(1, 1.0 - activeUnitDist / 165.0))
+    local strength = (t * t) * 0.34
+
+    -- Double-flash LED lightbar strobe cadence (red left, blue right)
+    local cycle = simTime % 0.88
+    local redPulse = 0.0
+    if cycle < 0.09 then
+        redPulse = 1.0 - (cycle / 0.09) * 0.2
+    elseif cycle >= 0.16 and cycle < 0.25 then
+        redPulse = 0.95 - ((cycle - 0.16) / 0.09) * 0.25
+    elseif cycle < 0.34 then
+        redPulse = 0.18
+    end
+
+    local bluePulse = 0.0
+    if cycle >= 0.44 and cycle < 0.53 then
+        bluePulse = 1.0 - ((cycle - 0.44) / 0.09) * 0.2
+    elseif cycle >= 0.60 and cycle < 0.69 then
+        bluePulse = 0.95 - ((cycle - 0.60) / 0.09) * 0.25
+    elseif cycle >= 0.69 and cycle < 0.78 then
+        bluePulse = 0.18
+    end
+
+    local rA = strength * redPulse
+    local bA = strength * bluePulse
+    local edgeW = w * 0.27
+    local topH = h * 0.20
+    local botH = h * 0.14
+
+    if ui.drawRectFilledMultiColor then
+        if rA > 0.004 then
+            local rSolid = rgbm(1.0, 0.08, 0.14, rA)
+            local rTop = rgbm(1.0, 0.08, 0.14, rA * 0.68)
+            local rBot = rgbm(1.0, 0.08, 0.14, rA * 0.35)
+            local rZero = rgbm(1.0, 0.08, 0.14, 0.0)
+            ui.drawRectFilledMultiColor(vec2(0, 0), vec2(edgeW, h), rSolid, rZero, rZero, rSolid)
+            ui.drawRectFilledMultiColor(vec2(0, 0), vec2(w * 0.62, topH), rTop, rZero, rZero, rZero)
+            ui.drawRectFilledMultiColor(vec2(0, h - botH), vec2(w * 0.48, h), rZero, rZero, rZero, rBot)
+        end
+        if bA > 0.004 then
+            local bSolid = rgbm(0.08, 0.45, 1.0, bA)
+            local bTop = rgbm(0.08, 0.45, 1.0, bA * 0.68)
+            local bBot = rgbm(0.08, 0.45, 1.0, bA * 0.35)
+            local bZero = rgbm(0.08, 0.45, 1.0, 0.0)
+            ui.drawRectFilledMultiColor(vec2(w - edgeW, 0), vec2(w, h), bZero, bSolid, bSolid, bZero)
+            ui.drawRectFilledMultiColor(vec2(w * 0.38, 0), vec2(w, topH), bZero, bTop, bZero, bZero)
+            ui.drawRectFilledMultiColor(vec2(w * 0.52, h - botH), vec2(w, h), bZero, bZero, bBot, bZero)
+        end
+    else
+        -- Fallback translucent edge tint for very old CSP builds
+        if rA > 0.01 then
+            ui.drawRectFilled(vec2(0, 0), vec2(w * 0.06, h), rgbm(1.0, 0.08, 0.14, rA * 0.75))
+        end
+        if bA > 0.01 then
+            ui.drawRectFilled(vec2(w * 0.94, 0), vec2(w, h), rgbm(0.08, 0.45, 1.0, bA * 0.75))
+        end
+    end
 end
 "#;
 
@@ -325,27 +500,55 @@ impl ScriptHttpServer {
 
         thread::spawn(move || {
             let overtake_body = NO_HESI_OVERTAKE_LUA.as_bytes();
-            let police_body = POLICE_LIGHTS_LUA.as_bytes();
+            let siren_wav = generate_police_siren_wav();
             while !stop_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(400)));
-                        let mut req_buf = [0u8; 512];
+                        let mut req_buf = [0u8; 1024];
                         let n = stream.read(&mut req_buf).unwrap_or(0);
-                        let req_line = String::from_utf8_lossy(&req_buf[..n]);
-                        let body = if req_line.contains("/police_lights.lua") {
-                            police_body
-                        } else {
-                            overtake_body
-                        };
+                        let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                        let first_line = req_text.lines().next().unwrap_or("");
+                        let host = req_text
+                            .lines()
+                            .find_map(|l| {
+                                let lower = l.to_ascii_lowercase();
+                                if lower.starts_with("host:") {
+                                    Some(l[5..].trim().to_string())
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or_else(|| format!("127.0.0.1:{}", port));
 
-                        let header = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = stream.write_all(header.as_bytes());
-                        let _ = stream.write_all(body);
-                        let _ = stream.flush();
+                        if first_line.contains("/siren.wav") {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nCache-Control: public, max-age=3600\r\nConnection: close\r\n\r\n",
+                                siren_wav.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(&siren_wav);
+                            let _ = stream.flush();
+                        } else if first_line.contains("/police_lights.lua") {
+                            let siren_url = format!("http://{}/siren.wav", host);
+                            let rendered = POLICE_LIGHTS_LUA.replace("__SIREN_URL__", &siren_url);
+                            let body = rendered.as_bytes();
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(body);
+                            let _ = stream.flush();
+                        } else {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                overtake_body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(overtake_body);
+                            let _ = stream.flush();
+                        }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(std::time::Duration::from_millis(60));
@@ -373,5 +576,23 @@ impl ScriptHttpServer {
 impl Drop for ScriptHttpServer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_valid_looping_police_siren_wav() {
+        let wav = generate_police_siren_wav();
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(&wav[36..40], b"data");
+        // 4.0s * 22050 Hz * 2 bytes/sample + 44 header = 176444 bytes
+        assert_eq!(wav.len(), 44 + 22_050 * 4 * 2);
+        // Ensure non-silent audio waveform
+        assert!(wav[200..400].iter().any(|&b| b != 0));
     }
 }

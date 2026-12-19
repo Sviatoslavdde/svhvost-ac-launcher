@@ -192,6 +192,105 @@ end
 
 /// Lightweight embedded HTTP micro-server that serves `nohesi_overtake.lua`
 /// to every connecting CSP client via `http://{ServerIP}:<port>/nohesi_overtake.lua`.
+/// Native CSP Online Lua script rendering flashing red/blue emergency lightbars
+/// on active pursuing "Police Unit" and undercover "Phantom" cars, plus a compact pursuit alert pill.
+pub const POLICE_LIGHTS_LUA: &str = r#"-- AC Server Launcher: Police & Undercover Phantom Red/Blue Emergency Strobes (CSP Online Lua)
+local simTime = 0
+local activeUnitName = nil
+local activeUnitDist = 9999
+local activeIsPhantom = false
+
+local function isLawCar(idx)
+    local name = ac.getDriverName(idx)
+    if not name or #name == 0 then return false, false, '' end
+    if name:sub(1, 11) == 'Police Unit' then return true, false, name end
+    if name:sub(1, 7) == 'Phantom' then return true, true, name end
+    return false, false, name
+end
+
+function script.update(dt)
+    simTime = simTime + dt
+    local sim = ac.getSim()
+    local player = ac.getCar(0)
+    if not sim or not player then
+        activeUnitName = nil
+        return
+    end
+    local bestDist = 190
+    local foundName = nil
+    local foundPhantom = false
+    for i = 1, (sim.carsCount or 0) - 1 do
+        local isLaw, isPhantom, dName = isLawCar(i)
+        if isLaw then
+            local car = ac.getCar(i)
+            if car and car.isActive and car.hazardLights then
+                local dist = car.position:distance(player.position)
+                if dist < bestDist then
+                    bestDist = dist
+                    foundName = dName
+                    foundPhantom = isPhantom
+                end
+            end
+        end
+    end
+    activeUnitName = foundName
+    activeUnitDist = bestDist
+    activeIsPhantom = foundPhantom
+end
+
+function script.draw3D()
+    local sim = ac.getSim()
+    if not sim or not render then return end
+    local phase = (math.floor(simTime * 11) % 2) == 0
+    local redCol = rgbm(18, 0.15, 0.15, 0.95)
+    local blueCol = rgbm(0.15, 0.55, 18, 0.95)
+    for i = 1, (sim.carsCount or 0) - 1 do
+        local isLaw, _, _ = isLawCar(i)
+        if isLaw then
+            local car = ac.getCar(i)
+            if car and car.isActive and car.hazardLights and car.position and car.up and car.side then
+                local roof = car.position + car.up * 1.48
+                local leftPos = roof - car.side * 0.36
+                local rightPos = roof + car.side * 0.36
+                pcall(function()
+                    if render.setBlendMode and render.BlendMode then
+                        render.setBlendMode(render.BlendMode.AlphaBlend)
+                    end
+                    if render.debugPoint then
+                        if phase then
+                            render.debugPoint(leftPos, 0.36, redCol)
+                            render.debugPoint(rightPos, 0.18, blueCol)
+                        else
+                            render.debugPoint(leftPos, 0.18, redCol)
+                            render.debugPoint(rightPos, 0.36, blueCol)
+                        end
+                    end
+                end)
+            end
+        end
+    end
+end
+
+function script.drawUI()
+    if not activeUnitName then return end
+    local sim = ac.getSim()
+    if not sim then return end
+    local w = sim.windowWidth or 1920
+    local cx = w * 0.5
+    local flashRed = (math.floor(simTime * 8) % 2) == 0
+    local accent = flashRed and rgbm(0.95, 0.18, 0.22, 0.95) or rgbm(0.18, 0.52, 1.0, 0.95)
+    local x1 = cx - 150
+    local x2 = cx + 150
+    ui.drawRectFilled(vec2(x1, 18), vec2(x2, 54), rgbm(0.05, 0.05, 0.07, 0.86), 8)
+    ui.drawRect(vec2(x1, 18), vec2(x2, 54), accent, 8, ui.CornerFlags.All, 2)
+    local title = activeIsPhantom and 'PHANTOM INTERCEPT' or 'POLICE PURSUIT'
+    ui.pushDWriteFont('Segoe UI')
+    ui.setCursor(vec2(x1 + 14, 24))
+    ui.dwriteText(string.format('%s  •  %s  (%dm)', title, activeUnitName, math.floor(activeUnitDist)), 13, accent)
+    ui.popDWriteFont()
+end
+"#;
+
 pub struct ScriptHttpServer {
     stop_flag: Option<Arc<AtomicBool>>,
     active_port: Option<u16>,
@@ -225,13 +324,20 @@ impl ScriptHttpServer {
         let stop_clone = Arc::clone(&stop);
 
         thread::spawn(move || {
-            let body = NO_HESI_OVERTAKE_LUA.as_bytes();
+            let overtake_body = NO_HESI_OVERTAKE_LUA.as_bytes();
+            let police_body = POLICE_LIGHTS_LUA.as_bytes();
             while !stop_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(400)));
                         let mut req_buf = [0u8; 512];
-                        let _ = stream.read(&mut req_buf);
+                        let n = stream.read(&mut req_buf).unwrap_or(0);
+                        let req_line = String::from_utf8_lossy(&req_buf[..n]);
+                        let body = if req_line.contains("/police_lights.lua") {
+                            police_body
+                        } else {
+                            overtake_body
+                        };
 
                         let header = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

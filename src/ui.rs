@@ -390,9 +390,10 @@ impl AcLauncherApp {
         match write_configs_to_server_dir_with_cars(&self.profile, &self.cars) {
             Ok((cfg_dir, generated)) => {
                 let racer_info = format!(
-                    "racers: {}, police: {}",
+                    "racers: {}, police: {}, phantoms: {}",
                     generated.street_racer_session_ids.len(),
-                    generated.police_session_ids.len()
+                    generated.police_session_ids.len(),
+                    generated.phantom_session_ids.len()
                 );
                 self.runner.push_log(
                     LogLevel::System,
@@ -473,14 +474,16 @@ impl AcLauncherApp {
             PathBuf::from(self.profile.server_dir.trim())
         };
 
-        if self.profile.photo_friends.show_overtake_hud
-            && self.profile.engine == ServerEngine::AssettoServer
-        {
+        let need_script_srv = self.profile.photo_friends.show_overtake_hud
+            || (self.profile.traffic.enabled
+                && (self.profile.traffic.police_enabled || self.profile.traffic.phantoms_enabled));
+        if need_script_srv && self.profile.engine == ServerEngine::AssettoServer {
             let sp = script_server_port(&self.profile);
             match self.script_server.start(sp) {
-                Ok(p) => self
-                    .runner
-                    .push_log(LogLevel::System, format!("Overtake HUD server active (port {}).", p)),
+                Ok(p) => self.runner.push_log(
+                    LogLevel::System,
+                    format!("CSP script server active (port {}: HUD / police lightbars).", p),
+                ),
                 Err(e) => self.runner.push_log(LogLevel::Warn, e),
             }
         } else {
@@ -964,12 +967,16 @@ impl AcLauncherApp {
             let keep_racers = self.profile.traffic.street_racers_enabled;
             let keep_police = self.profile.traffic.police_enabled;
             let keep_police_cnt = self.profile.traffic.police_count;
+            let keep_phantoms = self.profile.traffic.phantoms_enabled;
+            let keep_phantom_cnt = self.profile.traffic.phantom_count;
             self.profile.traffic = preset.config.clone();
             self.profile.traffic.auto_multilane_shashki = keep_multi;
             self.profile.traffic.variation_seed = keep_seed;
             self.profile.traffic.street_racers_enabled = keep_racers;
             self.profile.traffic.police_enabled = keep_police;
             self.profile.traffic.police_count = keep_police_cnt;
+            self.profile.traffic.phantoms_enabled = keep_phantoms;
+            self.profile.traffic.phantom_count = keep_phantom_cnt;
             self.profile.client_send_interval_hz = preset.recommended_send_hz;
             self.profile.engine = ServerEngine::AssettoServer;
             match apply_shutoko_exclusive_preset(&mut self.profile, &self.cars, &self.tracks, true)
@@ -990,12 +997,16 @@ impl AcLauncherApp {
         let keep_colors = self.profile.traffic.randomize_ai_colors;
         let keep_police = self.profile.traffic.police_enabled;
         let keep_police_cnt = self.profile.traffic.police_count;
+        let keep_phantoms = self.profile.traffic.phantoms_enabled;
+        let keep_phantom_cnt = self.profile.traffic.phantom_count;
         self.profile.traffic = preset.config.clone();
         self.profile.traffic.selected_pack = keep_pack;
         self.profile.traffic.auto_multilane_shashki = keep_multi;
         self.profile.traffic.randomize_ai_colors = keep_colors;
         self.profile.traffic.police_enabled = keep_police;
         self.profile.traffic.police_count = keep_police_cnt;
+        self.profile.traffic.phantoms_enabled = keep_phantoms;
+        self.profile.traffic.phantom_count = keep_phantom_cnt;
         self.profile.client_send_interval_hz = preset.recommended_send_hz;
         self.profile.engine = ServerEngine::AssettoServer;
         self.set_status(format!("Preset: {}", preset.title), false);
@@ -1662,15 +1673,29 @@ impl AcLauncherApp {
                     settings_row(ui, "Pursuit & Racers", |ui| {
                         ui.checkbox(
                             &mut self.profile.traffic.police_enabled,
-                            "Police Chase",
+                            "Police Chase (>100 km/h)",
                         )
                         .on_hover_text(
-                            "Plugin-driven patrol units with flashing lights that actively pursue you through traffic (auto-picks police mods or fast player cars).",
+                            "Marked patrol units cruise calmly in traffic and activate red/blue strobes & pursuit if you speed past over 100 km/h.",
                         );
                         if self.profile.traffic.police_enabled {
                             ui.add(
                                 egui::DragValue::new(&mut self.profile.traffic.police_count)
                                     .range(1..=3)
+                                    .suffix(" units"),
+                            );
+                        }
+                        ui.checkbox(
+                            &mut self.profile.traffic.phantoms_enabled,
+                            "Phantoms (Undercover)",
+                        )
+                        .on_hover_text(
+                            "Unmarked civilian traffic cars (hidden nametag) that light up red/blue strobes and chase you if you fly past over 100 km/h.",
+                        );
+                        if self.profile.traffic.phantoms_enabled {
+                            ui.add(
+                                egui::DragValue::new(&mut self.profile.traffic.phantom_count)
+                                    .range(1..=4)
                                     .suffix(" units"),
                             );
                         }
@@ -2497,13 +2522,24 @@ impl AcLauncherApp {
                         );
                         ui.checkbox(
                             &mut self.profile.traffic.police_enabled,
-                            "Police chase units (plugin)",
+                            "Police chase (>100 km/h)",
                         );
                         if self.profile.traffic.police_enabled {
                             ui.add(
                                 egui::DragValue::new(&mut self.profile.traffic.police_count)
                                     .range(1..=3)
                                     .suffix(" cops"),
+                            );
+                        }
+                        ui.checkbox(
+                            &mut self.profile.traffic.phantoms_enabled,
+                            "Phantom undercover cars",
+                        );
+                        if self.profile.traffic.phantoms_enabled {
+                            ui.add(
+                                egui::DragValue::new(&mut self.profile.traffic.phantom_count)
+                                    .range(1..=4)
+                                    .suffix(" phantoms"),
                             );
                         }
                     });

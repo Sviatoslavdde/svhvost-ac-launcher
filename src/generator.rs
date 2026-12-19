@@ -110,6 +110,7 @@ pub struct GeneratedConfigs {
     pub active_ai_slots: u32,
     pub street_racer_session_ids: Vec<u32>,
     pub police_session_ids: Vec<u32>,
+    pub phantom_session_ids: Vec<u32>,
     pub street_racers_settings_json: String,
 }
 
@@ -276,6 +277,49 @@ pub fn select_police_car_id(profile: &ServerProfile, installed_cars: &[CarInfo])
     "ks_nissan_gtr".to_string()
 }
 
+/// Select civilian sedan/passenger car IDs for undercover Phantom patrol cars blended into traffic.
+pub fn select_phantom_car_ids(profile: &ServerProfile, installed_cars: &[CarInfo]) -> Vec<String> {
+    let mut picked = Vec::new();
+    for s in &profile.car_slots {
+        if s.is_traffic
+            && matches!(s.role, TrafficRole::Passenger)
+            && !is_police_car_keyword(&s.car_id)
+            && !picked.contains(&s.car_id)
+        {
+            picked.push(s.car_id.clone());
+        }
+    }
+    if picked.is_empty() {
+        for c in installed_cars {
+            let id = c.id.to_lowercase();
+            if (id.contains("traffic") || id.contains("prius") || id.contains("crown") || id.contains("mark"))
+                && !id.contains("bus")
+                && !id.contains("truck")
+                && !id.contains("izuzu")
+                && !id.contains("isuzu")
+                && !is_police_car_keyword(&id)
+                && !picked.contains(&c.id)
+            {
+                picked.push(c.id.clone());
+                if picked.len() >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+    if picked.is_empty() {
+        for s in &profile.car_slots {
+            if !s.car_id.trim().is_empty() && !picked.contains(&s.car_id) {
+                picked.push(s.car_id.clone());
+            }
+        }
+    }
+    if picked.is_empty() {
+        picked.push("ks_nissan_gtr".to_string());
+    }
+    picked
+}
+
 pub fn generate_all_configs(profile: &ServerProfile) -> GeneratedConfigs {
     generate_all_configs_with_cars(profile, &[])
 }
@@ -369,10 +413,11 @@ pub fn generate_all_configs_with_cars(
         }
     }
 
-    // 2. AI Traffic slots (AI=fixed) + dedicated plugin-driven Street Racer & Police slots (AI=none + reserved GUID)
+    // 2. AI Traffic slots (AI=fixed) + dedicated plugin-driven Street Racer, Police & Phantom slots
     let mut active_ai_slots: u32 = 0;
     let mut street_racer_session_ids: Vec<u32> = Vec::new();
     let mut police_session_ids: Vec<u32> = Vec::new();
+    let mut phantom_session_ids: Vec<u32> = Vec::new();
     let mut car_overrides: Vec<(String, TrafficRole)> = Vec::new();
     let mut seen_override_models: BTreeSet<String> = BTreeSet::new();
 
@@ -524,6 +569,34 @@ pub fn generate_all_configs_with_cars(
                     car_idx, police_car_id, police_skin, reserved_guid
                 ));
                 police_session_ids.push(car_idx);
+                car_idx += 1;
+                active_ai_slots += 1;
+            }
+        }
+
+        // 2c. Optional undercover Phantom patrol units blended into regular traffic!
+        if profile.traffic.phantoms_enabled {
+            let phantom_pool = select_phantom_car_ids(profile, installed_cars);
+            let phantom_units = profile.traffic.phantom_count.clamp(1, 4);
+            for i in 0..phantom_units {
+                let p_car_id = &phantom_pool[(i as usize) % phantom_pool.len()];
+                let p_skin_base = installed_cars
+                    .iter()
+                    .find(|c| &c.id == p_car_id)
+                    .and_then(|c| c.skins.first())
+                    .map(|s| s.as_str())
+                    .unwrap_or("00_default");
+                let p_skin = if !p_skin_base.contains("/ABAH") {
+                    format!("{}/ABAH", p_skin_base)
+                } else {
+                    p_skin_base.to_string()
+                };
+                let reserved_guid = 76561199999200001u64 + i as u64;
+                entry_list.push_str(&format!(
+                    "[CAR_{}]\nMODEL={}\nSKIN={}\nSPECTATOR_MODE=0\nDRIVERNAME=\nTEAM=\nGUID={}\nBALLAST=0\nRESTRICTOR=0\n\n",
+                    car_idx, p_car_id, p_skin, reserved_guid
+                ));
+                phantom_session_ids.push(car_idx);
                 car_idx += 1;
                 active_ai_slots += 1;
             }
@@ -788,12 +861,14 @@ WIND_VARIATION_DIRECTION=15
         y
     };
 
-    let enable_plugins_yaml =
-        if !street_racer_session_ids.is_empty() || !police_session_ids.is_empty() {
-            "EnablePlugins:\n  - StreetRacersPlugin"
-        } else {
-            "EnablePlugins: []"
-        };
+    let enable_plugins_yaml = if !street_racer_session_ids.is_empty()
+        || !police_session_ids.is_empty()
+        || !phantom_session_ids.is_empty()
+    {
+        "EnablePlugins:\n  - StreetRacersPlugin"
+    } else {
+        "EnablePlugins: []"
+    };
 
     // 100% strict schema compatible with AssettoServer v0.0.54+
     let extra_cfg_yml = format!(
@@ -923,7 +998,7 @@ MAX_DEPTH = 0.2
         String::new()
     };
 
-    let overtake_script_block = if profile.photo_friends.show_overtake_hud {
+    let mut overtake_script_block = if profile.photo_friends.show_overtake_hud {
         format!(
             "\n; Optional Overtake Score HUD (served by launcher on port {port})\n[SCRIPT_0]\nSCRIPT = 'http://{{ServerIP}}:{port}/nohesi_overtake.lua'\nREQUIRED = 0\n",
             port = script_port
@@ -931,6 +1006,13 @@ MAX_DEPTH = 0.2
     } else {
         String::new()
     };
+    if !police_session_ids.is_empty() || !phantom_session_ids.is_empty() {
+        overtake_script_block.push_str(&format!(
+            "\n; Police & Phantom Red/Blue Emergency Lightbar Strobes (served on port {port})\n[SCRIPT_1]\nSCRIPT = 'http://{{ServerIP}}:{port}/police_lights.lua'\nREQUIRED = 0\n",
+            port = script_port
+        ));
+    }
+    let overtake_script_block = overtake_script_block;
 
     let no_penalties = profile.photo_friends.ruleset != ServerRuleset::RealisticRace;
 
@@ -1093,9 +1175,14 @@ Weather: {weather_preset}
         "PoliceEnabled": profile.traffic.police_enabled && !police_session_ids.is_empty(),
         "PoliceSessionIds": police_session_ids,
         "PoliceNamePrefix": "Police Unit",
+        "PhantomEnabled": profile.traffic.phantoms_enabled && !phantom_session_ids.is_empty(),
+        "PhantomSessionIds": phantom_session_ids,
+        "PhantomNamePrefix": "Phantom",
+        "PoliceTriggerSpeedKph": 100.0,
+        "PoliceTriggerDistanceMeters": 150.0,
+        "PoliceMaxSpeedKph": 275.0,
         "MinSpeedKph": 135.0,
         "MaxSpeedKph": 260.0,
-        "PoliceMaxSpeedKph": 275.0,
         "RespawnBehindMeters": 130.0,
         "MaxBehindMeters": 235.0,
         "MaxAheadMeters": 380.0,
@@ -1117,6 +1204,7 @@ Weather: {weather_preset}
         active_ai_slots,
         street_racer_session_ids,
         police_session_ids,
+        phantom_session_ids,
         street_racers_settings_json,
     }
 }
@@ -1159,9 +1247,12 @@ pub fn write_configs_to_server_dir_with_cars(
     fs::write(base.join("mods_manifest.json"), &generated.mods_manifest_json)
         .map_err(|e| format!("Failed to write mods_manifest.json: {}", e))?;
 
-    // Deploy / update StreetRacersPlugin when street racers OR police units are enabled
+    // Deploy / update StreetRacersPlugin when racers, police, or phantoms are enabled
     let plugin_dir = base.join("plugins").join("StreetRacersPlugin");
-    if !generated.street_racer_session_ids.is_empty() || !generated.police_session_ids.is_empty() {
+    if !generated.street_racer_session_ids.is_empty()
+        || !generated.police_session_ids.is_empty()
+        || !generated.phantom_session_ids.is_empty()
+    {
         fs::create_dir_all(&plugin_dir)
             .map_err(|e| format!("Failed to create StreetRacersPlugin folder: {}", e))?;
         fs::write(
@@ -1371,14 +1462,20 @@ mod tests {
         profile.traffic.street_racers_enabled = false;
         profile.traffic.police_enabled = true;
         profile.traffic.police_count = 2;
+        profile.traffic.phantoms_enabled = true;
+        profile.traffic.phantom_count = 2;
 
         let cfgs = generate_all_configs_with_cars(&profile, &[]);
         assert_eq!(cfgs.police_session_ids.len(), 2);
+        assert_eq!(cfgs.phantom_session_ids.len(), 2);
         assert!(cfgs.street_racer_session_ids.is_empty());
         assert!(cfgs.entry_list_ini.contains("GUID=76561199999100001"));
-        assert!(cfgs.entry_list_ini.contains("GUID=76561199999100002"));
+        assert!(cfgs.entry_list_ini.contains("GUID=76561199999200001"));
         assert!(cfgs.extra_cfg_yml.contains("EnablePlugins:\n  - StreetRacersPlugin"));
+        assert!(cfgs.csp_extra_options_ini.contains("police_lights.lua"));
         assert!(cfgs.street_racers_settings_json.contains("\"PoliceEnabled\": true"));
+        assert!(cfgs.street_racers_settings_json.contains("\"PhantomEnabled\": true"));
+        assert!(cfgs.street_racers_settings_json.contains("\"PoliceTriggerSpeedKph\": 100.0"));
         assert!(cfgs.street_racers_settings_json.contains("\"Enabled\": false"));
     }
 }

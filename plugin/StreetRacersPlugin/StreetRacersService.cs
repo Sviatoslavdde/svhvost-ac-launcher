@@ -22,12 +22,21 @@ public sealed class StreetRacersSettings
     public bool Enabled { get; set; } = true;
     public List<int> SlotSessionIds { get; set; } = [];
     public string NamePrefix { get; set; } = "Street Racer";
+
     public bool PoliceEnabled { get; set; } = false;
     public List<int> PoliceSessionIds { get; set; } = [];
     public string PoliceNamePrefix { get; set; } = "Police Unit";
+
+    public bool PhantomEnabled { get; set; } = false;
+    public List<int> PhantomSessionIds { get; set; } = [];
+    public string PhantomNamePrefix { get; set; } = "Phantom";
+
+    public float PoliceTriggerSpeedKph { get; set; } = 100f;
+    public float PoliceTriggerDistanceMeters { get; set; } = 150f;
+    public float PoliceMaxSpeedKph { get; set; } = 275f;
+
     public float MinSpeedKph { get; set; } = 135f;
     public float MaxSpeedKph { get; set; } = 260f;
-    public float PoliceMaxSpeedKph { get; set; } = 275f;
     public float RespawnBehindMeters { get; set; } = 130f;
     public float MaxBehindMeters { get; set; } = 235f;
     public float MaxAheadMeters { get; set; } = 380f;
@@ -35,6 +44,36 @@ public sealed class StreetRacersSettings
     public float LaneWidthMeters { get; set; } = 3.3f;
     public bool RandomizeColors { get; set; } = true;
     public bool HideNametags { get; set; } = false;
+}
+
+internal enum UnitRole
+{
+    StreetRacer,
+    Police,
+    Phantom,
+}
+
+internal enum RacerDriveMode
+{
+    FullPull,
+    Sprint,
+    LiftOff,
+}
+
+internal readonly struct ObstacleHit
+{
+    public readonly float BumperGapMeters;
+    public readonly float SpeedMs;
+    public readonly bool Found;
+
+    public ObstacleHit(float gap, float speedMs, bool found)
+    {
+        BumperGapMeters = gap;
+        SpeedMs = speedMs;
+        Found = found;
+    }
+
+    public static ObstacleHit Clear => new(100f, 999f, false);
 }
 
 /// <summary>
@@ -145,65 +184,35 @@ internal sealed class LaneCursor
         float camber = _spline.Operations.GetCamber(CurrentPointId, t);
         return (pt.Position, pt.Tangent, camber);
     }
-
-    public bool HasContinuousAhead(int steps)
-    {
-        if (!Valid) return false;
-        int cur = CurrentPointId;
-        var pts = _spline.Points;
-        for (int i = 0; i < steps; i++)
-        {
-            int nxt = pts[cur].NextId;
-            if (nxt < 0) return false;
-            cur = nxt;
-        }
-        return true;
-    }
-}
-
-internal enum RacerDriveMode
-{
-    FullPull,
-    Sprint,
-    LiftOff,
-}
-
-internal readonly struct ObstacleHit
-{
-    public readonly float BumperGapMeters;
-    public readonly float SpeedMs;
-    public readonly bool Found;
-
-    public ObstacleHit(float gap, float speedMs, bool found)
-    {
-        BumperGapMeters = gap;
-        SpeedMs = speedMs;
-        Found = found;
-    }
-
-    public static ObstacleHit Clear => new(100f, 999f, false);
 }
 
 internal sealed class RacerRuntimeState
 {
     public required EntryCar Car { get; init; }
     public required int CrewIndex { get; init; }
-    public required bool IsPolice { get; init; }
+    public required UnitRole Role { get; init; }
     public required string DisplayName { get; init; }
     public required LaneCursor PrimaryLane { get; set; }
     public required LaneCursor TargetLane { get; set; }
 
+    public bool IsLawEnforcement => Role is UnitRole.Police or UnitRole.Phantom;
+
     public bool Spawned { get; set; }
     public bool ChangingLane { get; set; }
     public float LaneBlend { get; set; } = 1f;
-    public float LaneChangeDurationSec { get; set; } = 0.92f;
+    public float LaneChangeDurationSec { get; set; } = 1.4f;
 
-    public float CurrentSpeedMs { get; set; } = 42f;
+    public bool Pursuing { get; set; }
+    public int TargetPlayerSessionId { get; set; } = -1;
+    public float CalmTimerSec { get; set; }
+    public float PatrolCruiseMs { get; set; } = 25f;
+
+    public float CurrentSpeedMs { get; set; } = 28f;
     public float PaceBiasMs { get; set; }
     public float Aggression { get; set; } = 1.0f;
     public RacerDriveMode DriveMode { get; set; } = RacerDriveMode.FullPull;
     public float ModeTimerSec { get; set; } = 2.5f;
-    public float ModeBoostMs { get; set; } = 18f;
+    public float ModeBoostMs { get; set; } = 16f;
     public float WeaveCooldownSec { get; set; }
     public float RespawnCooldownSec { get; set; }
     public float IndicatorTimerSec { get; set; }
@@ -250,6 +259,15 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         Color.FromArgb(248, 108, 28),
         Color.FromArgb(148, 158, 170),
         Color.FromArgb(24, 185, 214),
+    ];
+
+    private static readonly Color[] PhantomColors =
+    [
+        Color.FromArgb(30, 34, 42),   // Dark metallic grey
+        Color.FromArgb(16, 18, 22),   // Unmarked black
+        Color.FromArgb(182, 188, 196),// Civilian silver
+        Color.FromArgb(232, 235, 240),// Plain white
+        Color.FromArgb(42, 54, 72),   // Muted navy
     ];
 
     public StreetRacersService(
@@ -302,29 +320,27 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        if (!_settings.Enabled && !_settings.PoliceEnabled)
+        if (!_settings.Enabled && !_settings.PoliceEnabled && !_settings.PhantomEnabled)
         {
             Log.Information("[StreetRacersPlugin] Disabled in settings.json");
             return Task.CompletedTask;
         }
         if (_spline == null)
         {
-            Log.Warning("[StreetRacersPlugin] No AI spline loaded on this track; street racers & police disabled");
+            Log.Warning("[StreetRacersPlugin] No AI spline loaded on this track; racers/police/phantoms disabled");
             return Task.CompletedTask;
         }
 
-        InitRacers();
+        InitUnits();
         if (_racers.Count == 0)
         {
-            Log.Information("[StreetRacersPlugin] No reserved street racer or police slots found");
+            Log.Information("[StreetRacersPlugin] No reserved racer/police/phantom slots found");
             return Task.CompletedTask;
         }
 
         _lastTickMs = _sessionManager.ServerTimeMilliseconds;
         _entryCarManager.ClientConnected += OnClientConnected;
 
-        // Hook directly onto ACServer's exact tick loop AFTER Autofac finishes building it (zero circular dep,
-        // exact 1:1 packet cadence, zero skipped PakSequenceId, zero timer jitter!).
         _lifetime.ApplicationStarted.Register(() =>
         {
             if (_hookedServer) return;
@@ -333,11 +349,12 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                 var acServer = _scope.Resolve<ACServer>();
                 acServer.Update += OnServerUpdate;
                 _hookedServer = true;
-                int racerCnt = _racers.Count(r => !r.IsPolice);
-                int policeCnt = _racers.Count(r => r.IsPolice);
+                int racerCnt = _racers.Count(r => r.Role == UnitRole.StreetRacer);
+                int policeCnt = _racers.Count(r => r.Role == UnitRole.Police);
+                int phantomCnt = _racers.Count(r => r.Role == UnitRole.Phantom);
                 Log.Information(
-                    "[StreetRacersPlugin] Synced 1:1 to ACServer tick loop ({Racers} racer(s), {Police} police unit(s))",
-                    racerCnt, policeCnt);
+                    "[StreetRacersPlugin] Synced 1:1 to ACServer tick loop ({Racers} racer(s), {Police} police, {Phantoms} phantom(s))",
+                    racerCnt, policeCnt, phantomCnt);
             }
             catch (Exception ex)
             {
@@ -348,54 +365,76 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         return Task.CompletedTask;
     }
 
-    private void InitRacers()
+    private void InitUnits()
     {
-        var racerIdSet = new HashSet<int>(_settings.SlotSessionIds);
-        var policeIdSet = new HashSet<int>(_settings.PoliceSessionIds);
+        var racerIds = new HashSet<int>(_settings.SlotSessionIds);
+        var policeIds = new HashSet<int>(_settings.PoliceSessionIds);
+        var phantomIds = new HashSet<int>(_settings.PhantomSessionIds);
         int racerIdx = 0;
         int policeIdx = 0;
+        int phantomIdx = 0;
 
         foreach (var car in _entryCarManager.EntryCars)
         {
-            bool isPolice = _settings.PoliceEnabled && (
-                policeIdSet.Count > 0
-                    ? policeIdSet.Contains(car.SessionId)
+            bool isPhantom = _settings.PhantomEnabled && (
+                phantomIds.Count > 0
+                    ? phantomIds.Contains(car.SessionId)
+                    : (!car.AiControlled && car.AllowedGuids.Count > 0
+                        && car.AllowedGuids[0] >= 76561199999200000UL
+                        && car.AllowedGuids[0] < 76561199999300000UL));
+
+            bool isPolice = !isPhantom && _settings.PoliceEnabled && (
+                policeIds.Count > 0
+                    ? policeIds.Contains(car.SessionId)
                     : (!car.AiControlled && car.AllowedGuids.Count > 0
                         && car.AllowedGuids[0] >= 76561199999100000UL
                         && car.AllowedGuids[0] < 76561199999200000UL));
 
-            bool isRacer = !isPolice && _settings.Enabled && (
-                racerIdSet.Count > 0
-                    ? racerIdSet.Contains(car.SessionId)
+            bool isRacer = !isPhantom && !isPolice && _settings.Enabled && (
+                racerIds.Count > 0
+                    ? racerIds.Contains(car.SessionId)
                     : (!car.AiControlled && car.AllowedGuids.Count > 0
                         && car.AllowedGuids[0] >= 76561199999000000UL
                         && car.AllowedGuids[0] < 76561199999100000UL));
 
-            if (!isPolice && !isRacer) continue;
+            if (!isPhantom && !isPolice && !isRacer) continue;
 
             car.SetAiControl(false);
             car.AiMode = AiMode.None;
 
-            if (isPolice)
+            if (isPhantom)
             {
-                Color unitColor = policeIdx % 2 == 0
-                    ? Color.FromArgb(18, 26, 44)
-                    : Color.FromArgb(242, 245, 250);
+                _racers.Add(new RacerRuntimeState
+                {
+                    Car = car,
+                    CrewIndex = phantomIdx,
+                    Role = UnitRole.Phantom,
+                    DisplayName = $"{_settings.PhantomNamePrefix} {phantomIdx + 1}",
+                    PrimaryLane = new LaneCursor(_spline!),
+                    TargetLane = new LaneCursor(_spline!),
+                    PatrolCruiseMs = 23.5f + (phantomIdx % 3) * 2.2f, // ~85-100 km/h civilian blend
+                    PaceBiasMs = 2.0f + (phantomIdx % 2) * 1.4f,
+                    Aggression = 1.06f,
+                    Color = PhantomColors[phantomIdx % PhantomColors.Length],
+                    WeaveCooldownSec = 2.2f + phantomIdx * 0.7f,
+                });
+                phantomIdx++;
+            }
+            else if (isPolice)
+            {
                 _racers.Add(new RacerRuntimeState
                 {
                     Car = car,
                     CrewIndex = policeIdx,
-                    IsPolice = true,
+                    Role = UnitRole.Police,
                     DisplayName = $"{_settings.PoliceNamePrefix} {policeIdx + 1}",
                     PrimaryLane = new LaneCursor(_spline!),
                     TargetLane = new LaneCursor(_spline!),
-                    PaceBiasMs = 2.0f + policeIdx * 1.1f,
-                    Aggression = 1.05f + (policeIdx % 2) * 0.08f,
-                    DriveMode = RacerDriveMode.FullPull,
-                    ModeTimerSec = 2.0f,
-                    ModeBoostMs = 20f,
-                    Color = unitColor,
-                    WeaveCooldownSec = 0.9f + policeIdx * 0.35f,
+                    PatrolCruiseMs = 24.5f + (policeIdx % 3) * 1.8f, // ~88-100 km/h calm patrol
+                    PaceBiasMs = 2.5f + policeIdx * 1.0f,
+                    Aggression = 1.08f,
+                    Color = policeIdx % 2 == 0 ? Color.FromArgb(18, 26, 44) : Color.FromArgb(242, 245, 250),
+                    WeaveCooldownSec = 2.0f + policeIdx * 0.5f,
                 });
                 policeIdx++;
             }
@@ -405,7 +444,7 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                 {
                     Car = car,
                     CrewIndex = racerIdx,
-                    IsPolice = false,
+                    Role = UnitRole.StreetRacer,
                     DisplayName = $"{_settings.NamePrefix} {racerIdx + 1}",
                     PrimaryLane = new LaneCursor(_spline!),
                     TargetLane = new LaneCursor(_spline!),
@@ -415,7 +454,7 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                     ModeTimerSec = 2.0f + racerIdx * 0.55f,
                     ModeBoostMs = 15f + (racerIdx % 3) * 5.5f,
                     Color = PickRandomColor(racerIdx),
-                    WeaveCooldownSec = 0.8f + racerIdx * 0.35f,
+                    WeaveCooldownSec = 1.4f + racerIdx * 0.35f,
                 });
                 racerIdx++;
             }
@@ -438,7 +477,8 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
             SessionId = r.Car.SessionId,
             Name = r.DisplayName
         });
-        if (_settings.RandomizeColors && r.Car.DriverOptionsFlags.HasFlag(AssettoServer.Server.Configuration.DriverOptionsFlags.AllowColorChange))
+        if ((r.Role != UnitRole.StreetRacer || _settings.RandomizeColors)
+            && r.Car.DriverOptionsFlags.HasFlag(AssettoServer.Server.Configuration.DriverOptionsFlags.AllowColorChange))
         {
             client.SendPacket(new CSPCarColorUpdate
             {
@@ -446,7 +486,8 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                 Color = r.Color
             });
         }
-        if (_settings.HideNametags && !r.IsPolice)
+        bool hideTag = ShouldHideNametag(r);
+        if (hideTag)
         {
             client.SendPacket(new CSPCarVisibilityUpdate
             {
@@ -456,6 +497,13 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         }
     }
 
+    private bool ShouldHideNametag(RacerRuntimeState r) => r.Role switch
+    {
+        UnitRole.Police => false,
+        UnitRole.Phantom => !r.Pursuing, // Disguised as ordinary traffic until it lights up!
+        _ => _settings.HideNametags,
+    };
+
     private void BroadcastRacerMeta(RacerRuntimeState r)
     {
         _entryCarManager.BroadcastPacket(new CarConnected
@@ -463,7 +511,8 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
             SessionId = r.Car.SessionId,
             Name = r.DisplayName
         });
-        if (_settings.RandomizeColors && r.Car.DriverOptionsFlags.HasFlag(AssettoServer.Server.Configuration.DriverOptionsFlags.AllowColorChange))
+        if ((r.Role != UnitRole.StreetRacer || _settings.RandomizeColors)
+            && r.Car.DriverOptionsFlags.HasFlag(AssettoServer.Server.Configuration.DriverOptionsFlags.AllowColorChange))
         {
             _entryCarManager.BroadcastPacket(new CSPCarColorUpdate
             {
@@ -471,15 +520,25 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                 Color = r.Color
             });
         }
-        if (_settings.HideNametags && !r.IsPolice)
+        _entryCarManager.BroadcastPacket(new CSPCarVisibilityUpdate
         {
-            _entryCarManager.BroadcastPacket(new CSPCarVisibilityUpdate
+            SessionId = r.Car.SessionId,
+            Visible = ShouldHideNametag(r) ? CSPCarVisibility.Invisible : CSPCarVisibility.Visible
+        });
+        r.Announced = true;
+    }
+
+    private void BroadcastPoliceAlert(string text)
+    {
+        try
+        {
+            _entryCarManager.BroadcastPacket(new ChatMessage
             {
-                SessionId = r.Car.SessionId,
-                Visible = CSPCarVisibility.Invisible
+                SessionId = 255,
+                Message = text
             });
         }
-        r.Announced = true;
+        catch { }
     }
 
     private static Color PickRandomColor(int salt)
@@ -500,16 +559,9 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
             CollectPlayersAndTraffic();
             if (_players.Count == 0) return;
 
-            var anchor = _players[0];
-            var (anchorPt, anchorDistSq) = _spline.WorldToSpline(anchor.Status.Position);
-            if (anchorPt < 0 || anchorDistSq > 90f * 90f) return;
-
-            var ops = _spline.Operations;
-            var anchorFwd = SafeNormalizeXZ(ops.GetForwardVector(anchorPt));
-            if (anchorFwd == Vector3.Zero) return;
-
-            float playerSpeedMs = anchor.Status.Velocity.Length();
-            if (playerSpeedMs < 6f) playerSpeedMs = 28f;
+            var primaryPlayer = _players[0];
+            var (anchorPt, anchorDistSq) = _spline.WorldToSpline(primaryPlayer.Status.Position);
+            if (anchorPt < 0 || anchorDistSq > 95f * 95f) return;
 
             float leaderLongDist = 0f;
             bool hasLeader = false;
@@ -519,35 +571,48 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                 var r = _racers[i];
                 if (r.RespawnCooldownSec > 0f) r.RespawnCooldownSec -= dt;
 
+                // Evaluate law enforcement radar trigger (>100 km/h) across ALL connected players!
+                var anchor = ResolveAnchorForUnit(r, primaryPlayer, dt);
+                var (unitAnchorPt, unitDistSq) = anchor == primaryPlayer
+                    ? (anchorPt, anchorDistSq)
+                    : _spline.WorldToSpline(anchor.Status.Position);
+                if (unitAnchorPt < 0 || unitDistSq > 95f * 95f) continue;
+
+                var anchorFwd = SafeNormalizeXZ(_spline.Operations.GetForwardVector(unitAnchorPt));
+                if (anchorFwd == Vector3.Zero) continue;
+
+                float playerSpeedMs = anchor.Status.Velocity.Length();
                 var rel = r.SmoothPos - anchor.Status.Position;
                 float longDist = Vector3.Dot(rel, anchorFwd);
                 float totalDistSq = rel.LengthSquared();
 
-                float maxBehind = r.IsPolice ? 245f : _settings.MaxBehindMeters;
-                float maxAhead = r.IsPolice ? 240f : _settings.MaxAheadMeters;
+                // Patrolling cops/phantoms spawn ahead OR behind on traffic lanes so you pass them naturally!
+                float maxBehind = r.IsLawEnforcement ? (r.Pursuing ? 255f : 220f) : _settings.MaxBehindMeters;
+                float maxAhead = r.IsLawEnforcement ? (r.Pursuing ? 250f : 360f) : _settings.MaxAheadMeters;
+
                 bool needRespawn = !r.Spawned
                     || !r.PrimaryLane.Valid
                     || (r.RespawnCooldownSec <= 0f && (
                         longDist < -maxBehind
                         || longDist > maxAhead
-                        || totalDistSq > 400f * 400f));
+                        || totalDistSq > 420f * 420f));
 
                 if (needRespawn)
                 {
-                    if (!RespawnBehindPlayer(r, anchor, anchorPt, playerSpeedMs, nowMs))
+                    if (!RespawnUnitNearPlayer(r, anchor, unitAnchorPt, Math.Max(18f, playerSpeedMs), nowMs))
                     {
                         continue;
                     }
                     longDist = Vector3.Dot(r.SmoothPos - anchor.Status.Position, anchorFwd);
                 }
 
-                if (!r.IsPolice && !hasLeader)
+                if (r.Role == UnitRole.StreetRacer && !hasLeader)
                 {
                     leaderLongDist = longDist;
                     hasLeader = true;
                 }
 
-                StepRacer(r, anchor, longDist, leaderLongDist, playerSpeedMs, dt, nowMs);
+                StepUnit(r, anchor, longDist, leaderLongDist, Math.Max(0f, playerSpeedMs), dt, nowMs);
             }
         }
         catch (Exception ex)
@@ -557,6 +622,106 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                 _errorLogged = true;
                 Log.Warning(ex, "[StreetRacersPlugin] Error during update tick");
             }
+        }
+    }
+
+    private EntryCar ResolveAnchorForUnit(RacerRuntimeState r, EntryCar fallback, float dt)
+    {
+        if (!r.IsLawEnforcement) return fallback;
+
+        float triggerMs = _settings.PoliceTriggerSpeedKph / 3.6f; // default 100 km/h
+        float triggerDist = r.Role == UnitRole.Phantom
+            ? Math.Max(100f, _settings.PoliceTriggerDistanceMeters - 15f)
+            : _settings.PoliceTriggerDistanceMeters;
+        float triggerDistSq = triggerDist * triggerDist;
+
+        // If already pursuing, track that player until escaped or calmed down below 95 km/h
+        if (r.Pursuing)
+        {
+            EntryCar? target = _players.FirstOrDefault(p => p.SessionId == r.TargetPlayerSessionId);
+            if (target == null)
+            {
+                EndPursuit(r, silent: true);
+                return fallback;
+            }
+            float distSq = Vector3.DistanceSquared(r.SmoothPos, target.Status.Position);
+            float spdKph = target.Status.Velocity.Length() * 3.6f;
+            if (distSq > 265f * 265f)
+            {
+                EndPursuit(r, silent: false);
+                return fallback;
+            }
+            if (spdKph < _settings.PoliceTriggerSpeedKph - 5f)
+            {
+                r.CalmTimerSec += dt;
+                if (r.CalmTimerSec >= 8.5f)
+                {
+                    EndPursuit(r, silent: false);
+                    return fallback;
+                }
+            }
+            else
+            {
+                r.CalmTimerSec = 0f;
+            }
+            return target;
+        }
+
+        // Patrolling standby: radar check for any player exceeding 100 km/h nearby!
+        if (!r.Spawned) return fallback;
+        for (int i = 0; i < _players.Count; i++)
+        {
+            var p = _players[i];
+            float dy = MathF.Abs(p.Status.Position.Y - r.SmoothPos.Y);
+            if (dy > 12f) continue;
+            float distSq = Vector3.DistanceSquared(r.SmoothPos, p.Status.Position);
+            float spdMs = p.Status.Velocity.Length();
+            if (distSq <= triggerDistSq && spdMs >= triggerMs)
+            {
+                r.Pursuing = true;
+                r.TargetPlayerSessionId = p.SessionId;
+                r.CalmTimerSec = 0f;
+                r.DriveMode = RacerDriveMode.FullPull;
+                r.WeaveCooldownSec = 0.25f;
+                // Reveal Phantom nametag immediately so player knows an unmarked unit lit up!
+                if (r.Role == UnitRole.Phantom)
+                {
+                    _entryCarManager.BroadcastPacket(new CSPCarVisibilityUpdate
+                    {
+                        SessionId = r.Car.SessionId,
+                        Visible = CSPCarVisibility.Visible
+                    });
+                    BroadcastPoliceAlert($"[PHANTOM] {r.DisplayName} spotted you at {Math.Round(spdMs * 3.6f)} km/h!");
+                }
+                else
+                {
+                    BroadcastPoliceAlert($"[POLICE] {r.DisplayName} spotted you at {Math.Round(spdMs * 3.6f)} km/h!");
+                }
+                return p;
+            }
+        }
+
+        return fallback;
+    }
+
+    private void EndPursuit(RacerRuntimeState r, bool silent)
+    {
+        r.Pursuing = false;
+        r.TargetPlayerSessionId = -1;
+        r.CalmTimerSec = 0f;
+        r.IndicatorFlag = 0;
+        if (r.Role == UnitRole.Phantom)
+        {
+            _entryCarManager.BroadcastPacket(new CSPCarVisibilityUpdate
+            {
+                SessionId = r.Car.SessionId,
+                Visible = CSPCarVisibility.Invisible
+            });
+        }
+        if (!silent)
+        {
+            string tag = r.Role == UnitRole.Phantom ? "PHANTOM" : "POLICE";
+            BroadcastPoliceAlert($"[{tag}] {r.DisplayName} lost pursuit - back to patrol.");
         }
     }
 
@@ -580,32 +745,45 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         }
     }
 
-    private bool RespawnBehindPlayer(RacerRuntimeState r, EntryCar anchor, int playerPointId, float playerSpeedMs, long nowMs)
+    private bool RespawnUnitNearPlayer(RacerRuntimeState r, EntryCar anchor, int playerPointId, float playerSpeedMs, long nowMs)
     {
-        float baseBack = r.IsPolice ? 105f : _settings.RespawnBehindMeters;
-        float spread = r.IsPolice ? 20f : _settings.CrewSpreadMeters;
-        float targetBack = baseBack + r.CrewIndex * spread;
-        int basePt = WalkBackwardSameDirection(playerPointId, targetBack);
+        int basePt;
+        if (r.IsLawEnforcement && !r.Pursuing)
+        {
+            // Patrol units & unmarked Phantoms spawn AHEAD in traffic so you naturally blast past them at >100 km/h!
+            float aheadDist = r.Role == UnitRole.Phantom
+                ? (175f + r.CrewIndex * 85f)
+                : (135f + r.CrewIndex * 110f);
+            basePt = WalkForwardSameDirection(playerPointId, aheadDist);
+        }
+        else
+        {
+            float baseBack = r.IsLawEnforcement ? 110f : _settings.RespawnBehindMeters;
+            float spread = r.IsLawEnforcement ? 22f : _settings.CrewSpreadMeters;
+            basePt = WalkBackwardSameDirection(playerPointId, baseBack + r.CrewIndex * spread);
+        }
         if (basePt < 0) return false;
 
-        // Only pick a REAL verified traffic-free lane from the AiSpline!
-        int spawnPt = PickRealValidLanePoint(basePt, r, anchor);
+        // Strict traffic-free spawn: if every lane is busy right now, wait for the next tick!
+        int spawnPt = PickTrafficFreeLanePoint(basePt, r, anchor);
         if (spawnPt < 0 || !r.PrimaryLane.ResetTo(spawnPt)) return false;
 
-        float maxMs = (r.IsPolice ? _settings.PoliceMaxSpeedKph : _settings.MaxSpeedKph) / 3.6f;
+        float maxMs = (r.IsLawEnforcement ? _settings.PoliceMaxSpeedKph : _settings.MaxSpeedKph) / 3.6f;
         r.TargetLane.ResetTo(spawnPt);
         r.ChangingLane = false;
         r.LaneBlend = 1f;
-        r.CurrentSpeedMs = Math.Clamp(playerSpeedMs + (r.IsPolice ? 16f : 14f), _settings.MinSpeedKph / 3.6f, maxMs);
+        r.CurrentSpeedMs = (r.IsLawEnforcement && !r.Pursuing)
+            ? r.PatrolCruiseMs
+            : Math.Clamp(playerSpeedMs + (r.IsLawEnforcement ? 14f : 12f), _settings.MinSpeedKph / 3.6f, maxMs);
         r.DriveMode = RacerDriveMode.FullPull;
         r.ModeTimerSec = 2.8f + Random.Shared.NextSingle() * 2.2f;
-        r.ModeBoostMs = r.IsPolice ? 22f : (15f + Random.Shared.NextSingle() * 10f);
-        r.WeaveCooldownSec = 1.4f + (r.CrewIndex % 4) * 0.45f;
+        r.ModeBoostMs = 15f + Random.Shared.NextSingle() * 10f;
+        r.WeaveCooldownSec = 1.6f + (r.CrewIndex % 4) * 0.45f;
         r.RespawnCooldownSec = 2.5f;
         r.IndicatorTimerSec = 0f;
         r.IndicatorFlag = 0;
         r.SmoothSteer = 0f;
-        if (!r.IsPolice)
+        if (r.Role == UnitRole.StreetRacer)
         {
             r.Color = PickRandomColor(Random.Shared.Next(100));
         }
@@ -616,13 +794,14 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         r.SmoothHeading = SafeNormalize(eval.Tangent);
         r.SmoothCamber = eval.Camber;
 
-        WriteCarStatus(r, r.SmoothPos, r.SmoothHeading, r.CurrentSpeedMs, eval.Camber, false, 255, 100f, nowMs);
+        WriteCarStatus(r, r.SmoothPos, r.SmoothHeading, r.CurrentSpeedMs, eval.Camber, false, 180, 120f, nowMs);
 
         if (!r.Announced)
         {
             BroadcastRacerMeta(r);
         }
-        else if (!r.IsPolice && _settings.RandomizeColors && r.Car.DriverOptionsFlags.HasFlag(AssettoServer.Server.Configuration.DriverOptionsFlags.AllowColorChange))
+        else if (r.Role == UnitRole.StreetRacer && _settings.RandomizeColors
+            && r.Car.DriverOptionsFlags.HasFlag(AssettoServer.Server.Configuration.DriverOptionsFlags.AllowColorChange))
         {
             _entryCarManager.BroadcastPacket(new CSPCarColorUpdate
             {
@@ -638,14 +817,12 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         float roll = Random.Shared.NextSingle();
         if (longDistToPlayer < -35f)
         {
-            // Charge hard from behind to catch up and fly past the player.
             r.DriveMode = RacerDriveMode.FullPull;
             r.ModeBoostMs = 20f + Random.Shared.NextSingle() * 14f;
             r.ModeTimerSec = 2.6f + Random.Shared.NextSingle() * 2.0f;
         }
         else if (longDistToPlayer > 165f)
         {
-            // Briefly lift off when far ahead so rolling battles stay alive without instant teleporting.
             r.DriveMode = RacerDriveMode.LiftOff;
             r.ModeBoostMs = -6f - Random.Shared.NextSingle() * 5f;
             r.ModeTimerSec = 1.6f + Random.Shared.NextSingle() * 1.4f;
@@ -664,14 +841,13 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         }
         else
         {
-            // Short throttle lift creates natural speed differences & overtakes between crew cars.
             r.DriveMode = RacerDriveMode.LiftOff;
             r.ModeBoostMs = -4f - Random.Shared.NextSingle() * 4f;
             r.ModeTimerSec = 0.8f + Random.Shared.NextSingle() * 1.0f;
         }
     }
 
-    private void StepRacer(
+    private void StepUnit(
         RacerRuntimeState r,
         EntryCar anchor,
         float longDistToPlayer,
@@ -681,34 +857,37 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         long nowMs)
     {
         float minMs = _settings.MinSpeedKph / 3.6f;
-        float maxMs = (r.IsPolice ? _settings.PoliceMaxSpeedKph : _settings.MaxSpeedKph) / 3.6f;
+        float maxMs = (r.IsLawEnforcement ? _settings.PoliceMaxSpeedKph : _settings.MaxSpeedKph) / 3.6f;
         float desiredSpeedMs;
 
-        if (r.IsPolice)
+        if (r.IsLawEnforcement && !r.Pursuing)
         {
-            // Police pursuit mode: aggressively close behind/beside the player, never run off ahead!
+            // Calm traffic cruise until someone flies past > 100 km/h!
+            desiredSpeedMs = r.PatrolCruiseMs;
+        }
+        else if (r.IsLawEnforcement && r.Pursuing)
+        {
+            // Active pursuit: stay on the speeder's tail (12-44m behind/beside), never run off ahead!
             float targetSlotBack = -12f - r.CrewIndex * 16f;
-            float errBehind = targetSlotBack - longDistToPlayer; // > 0 means cop needs to speed up
-            if (errBehind > 22f)
+            float errBehind = targetSlotBack - longDistToPlayer;
+            if (errBehind > 20f)
             {
                 r.DriveMode = RacerDriveMode.FullPull;
-                desiredSpeedMs = Math.Clamp(playerSpeedMs + 16f + Math.Min(16f, errBehind * 0.25f), minMs, maxMs);
+                desiredSpeedMs = Math.Clamp(playerSpeedMs + 16f + Math.Min(18f, errBehind * 0.28f), minMs, maxMs);
             }
-            else if (errBehind > -8f)
+            else if (errBehind > -6f)
             {
                 r.DriveMode = RacerDriveMode.Sprint;
-                desiredSpeedMs = Math.Clamp(playerSpeedMs + errBehind * 0.38f + 1.5f, 18f, maxMs);
+                desiredSpeedMs = Math.Clamp(playerSpeedMs + errBehind * 0.40f + 1.5f, 16f, maxMs);
             }
             else
             {
-                // Accidentally pulled ahead of suspect -> ease off / brake back into pursuit mirror!
                 r.DriveMode = RacerDriveMode.LiftOff;
-                desiredSpeedMs = Math.Clamp(playerSpeedMs - Math.Min(16f, (-errBehind) * 0.45f), 12f, maxMs);
+                desiredSpeedMs = Math.Clamp(playerSpeedMs - Math.Min(18f, (-errBehind) * 0.48f), 10f, maxMs);
             }
         }
         else
         {
-            // 1. Dynamic pull / sprint / lift-off cycle (real accelerating bursts instead of cruise control!)
             r.ModeTimerSec -= dt;
             if (r.ModeTimerSec <= 0f || (longDistToPlayer < -55f && r.DriveMode != RacerDriveMode.FullPull))
             {
@@ -725,7 +904,6 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                 desiredSpeedMs = Math.Min(desiredSpeedMs, playerSpeedMs - 6f);
             }
 
-            // Loose crew rubber-band so racers battle near each other without matching speed rigidly
             if (r.CrewIndex > 0)
             {
                 float distBehindLeader = leaderOffset - longDistToPlayer;
@@ -738,29 +916,49 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
             desiredSpeedMs = Math.Clamp(desiredSpeedMs, floorMs, maxMs);
         }
 
-        // 2. Real bumper-to-bumper obstacle detection (checks current position + active lane + target lane!)
-        var activeEval = (r.ChangingLane ? r.TargetLane : r.PrimaryLane).Evaluate();
-        var activeFwd = SafeNormalizeXZ(activeEval.Tangent);
-        var activeRight = new Vector3(-activeFwd.Z, 0f, activeFwd.X);
+        // Strict bumper-to-bumper obstacle check across SmoothPos, PrimaryLane, AND TargetLane!
+        var headXZ = SafeNormalizeXZ(r.SmoothHeading);
+        var headRight = new Vector3(-headXZ.Z, 0f, headXZ.X);
+        var bodyObs = FindClosestObstacleAhead(r.SmoothPos, headXZ, headRight, r, anchor);
 
-        var laneObs = FindClosestObstacleAhead(activeEval.Position, activeFwd, activeRight, r, anchor);
-        var bodyObs = FindClosestObstacleAhead(r.SmoothPos, SafeNormalizeXZ(r.SmoothHeading), new Vector3(-SafeNormalizeXZ(r.SmoothHeading).Z, 0f, SafeNormalizeXZ(r.SmoothHeading).X), r, anchor);
-        var obs = bodyObs.BumperGapMeters < laneObs.BumperGapMeters ? bodyObs : laneObs;
+        var primEval = r.PrimaryLane.Evaluate();
+        var primFwd = SafeNormalizeXZ(primEval.Tangent);
+        var primRight = new Vector3(-primFwd.Z, 0f, primFwd.X);
+        var primObs = FindClosestObstacleAhead(primEval.Position, primFwd, primRight, r, anchor);
+
+        var obs = bodyObs.BumperGapMeters < primObs.BumperGapMeters ? bodyObs : primObs;
+        bool targetBlocked = false;
+        if (r.ChangingLane)
+        {
+            var tgtEval = r.TargetLane.Evaluate();
+            var tgtFwd = SafeNormalizeXZ(tgtEval.Tangent);
+            var tgtRight = new Vector3(-tgtFwd.Z, 0f, tgtFwd.X);
+            var tgtObs = FindClosestObstacleAhead(tgtEval.Position, tgtFwd, tgtRight, r, anchor);
+            if (tgtObs.Found && tgtObs.BumperGapMeters < 9f)
+            {
+                targetBlocked = true;
+            }
+            if (tgtObs.BumperGapMeters < obs.BumperGapMeters)
+            {
+                obs = tgtObs;
+            }
+        }
 
         float aheadGap = obs.BumperGapMeters;
         bool blockedAhead = obs.Found && aheadGap < 58f;
-        bool urgentBlock = obs.Found && aheadGap < 18f;
+        bool urgentBlock = obs.Found && aheadGap < 20f;
 
-        // 3. Smooth single-lane cutting (police bias slightly toward player's lane when clear!)
+        // Smooth single-lane switching (patrol cops cruise calmly; pursuing cops cut toward player's lane!)
         if (!r.ChangingLane)
         {
             r.WeaveCooldownSec -= dt;
-            if (blockedAhead || r.WeaveCooldownSec <= 0f)
+            bool wantWeave = blockedAhead || ((!r.IsLawEnforcement || r.Pursuing) && r.WeaveCooldownSec <= 0f);
+            if (wantWeave)
             {
                 CollectSafeAdjacentLanes(r.PrimaryLane.CurrentPointId, _candidateNeighbors);
                 int bestNeighbor = -1;
-                float bestScore = aheadGap + (blockedAhead ? 2.5f : 6.0f);
-                float curPlayerLat = MathF.Abs(Vector3.Dot(anchor.Status.Position - activeEval.Position, activeRight));
+                float bestScore = aheadGap + (blockedAhead ? 2.5f : 7.0f);
+                float curPlayerLat = MathF.Abs(Vector3.Dot(anchor.Status.Position - primEval.Position, primRight));
 
                 for (int i = 0; i < _candidateNeighbors.Count; i++)
                 {
@@ -771,24 +969,22 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
 
                     if (!IsSideGapClear(nPos, nFwd, nRight, r, anchor))
                         continue;
-
                     if (!HasForwardChain(nPt, 8))
                         continue;
 
                     var nObs = FindClosestObstacleAhead(nPos, nFwd, nRight, r, anchor);
                     float nGap = nObs.BumperGapMeters;
-                    // Never change into an immediately blocked slower car!
-                    if (nObs.Found && nGap < 10f && nObs.SpeedMs < r.CurrentSpeedMs - 6f)
+                    if (nObs.Found && nGap < 16f)
                         continue;
 
                     float bonus = 0f;
-                    if (r.IsPolice)
+                    if (r.IsLawEnforcement && r.Pursuing)
                     {
                         float nPlayerLat = MathF.Abs(Vector3.Dot(anchor.Status.Position - nPos, nRight));
                         if (nGap > 24f && nPlayerLat + 1.0f < curPlayerLat)
                             bonus += 18f;
                     }
-                    else if (r.WeaveCooldownSec <= 0f && nGap > 48f)
+                    else if (!r.IsLawEnforcement && r.WeaveCooldownSec <= 0f && nGap > 50f)
                     {
                         bonus += 10f + Random.Shared.NextSingle() * 14f;
                     }
@@ -804,17 +1000,21 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                 if (bestNeighbor >= 0 && r.TargetLane.ResetTo(bestNeighbor))
                 {
                     var relToTarget = _spline!.Points[bestNeighbor].Position - _spline.Points[r.PrimaryLane.CurrentPointId].Position;
-                    bool goingRight = Vector3.Dot(relToTarget, activeRight) > 0f;
+                    bool goingRight = Vector3.Dot(relToTarget, primRight) > 0f;
                     r.ChangingLane = true;
                     r.LaneBlend = 0f;
                     r.LaneChangeDurationSec = urgentBlock
-                        ? 1.05f
-                        : (r.IsPolice ? (1.15f + Random.Shared.NextSingle() * 0.25f) : (1.30f + Random.Shared.NextSingle() * 0.35f));
+                        ? 1.08f
+                        : (r.IsLawEnforcement && r.Pursuing
+                            ? (1.18f + Random.Shared.NextSingle() * 0.25f)
+                            : (1.35f + Random.Shared.NextSingle() * 0.35f));
                     r.IndicatorFlag = goingRight ? CarStatusFlags.IndicateRight : CarStatusFlags.IndicateLeft;
                     r.IndicatorTimerSec = r.LaneChangeDurationSec;
                     r.WeaveCooldownSec = urgentBlock
                         ? 0.9f
-                        : (r.IsPolice ? (1.35f + Random.Shared.NextSingle() * 0.9f) : (1.85f + Random.Shared.NextSingle() * 1.40f));
+                        : (r.IsLawEnforcement && r.Pursuing
+                            ? (1.35f + Random.Shared.NextSingle() * 0.95f)
+                            : (1.95f + Random.Shared.NextSingle() * 1.40f));
                 }
                 else if (r.WeaveCooldownSec <= 0f)
                 {
@@ -823,49 +1023,48 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
             }
         }
 
-        // 4. REAL obstacle speed-matching — NO high minimum speed floor so cars NEVER plow through traffic!
+        // Real obstacle speed-matching (ZERO plowing through slower cars or buses!)
         bool braking = false;
         bool hardBrake = false;
         if (obs.Found && aheadGap < 58f)
         {
             float safeLimitMs;
-            if (aheadGap <= 2.5f)
+            if (aheadGap <= 3.0f)
             {
-                // Right at bumper: match blocking car speed (or slower) — zero ghosting!
-                safeLimitMs = Math.Max(0f, obs.SpeedMs - 2.2f);
+                safeLimitMs = Math.Max(0f, obs.SpeedMs - 2.5f);
                 hardBrake = true;
             }
-            else if (aheadGap < 18f)
+            else if (aheadGap < 20f)
             {
-                safeLimitMs = obs.SpeedMs + (aheadGap - 2.5f) * 0.50f;
-                hardBrake = r.CurrentSpeedMs > safeLimitMs + 3f;
+                safeLimitMs = obs.SpeedMs + (aheadGap - 3.0f) * 0.45f;
+                hardBrake = r.CurrentSpeedMs > safeLimitMs + 2.5f;
             }
             else
             {
-                safeLimitMs = obs.SpeedMs + (aheadGap - 10f) * 0.82f;
+                safeLimitMs = obs.SpeedMs + (aheadGap - 11f) * 0.78f;
             }
             if (safeLimitMs < desiredSpeedMs)
             {
                 desiredSpeedMs = Math.Max(0f, safeLimitMs);
             }
-            braking = desiredSpeedMs < r.CurrentSpeedMs - 1.5f;
+            braking = desiredSpeedMs < r.CurrentSpeedMs - 1.2f;
         }
 
         byte gas;
         if (hardBrake)
         {
-            r.CurrentSpeedMs = Math.Max(desiredSpeedMs, r.CurrentSpeedMs - 20.0f * dt);
+            r.CurrentSpeedMs = Math.Max(desiredSpeedMs, r.CurrentSpeedMs - 22.0f * dt);
             gas = 0;
         }
         else if (braking)
         {
-            r.CurrentSpeedMs = Math.Max(desiredSpeedMs, r.CurrentSpeedMs - 12.5f * dt);
+            r.CurrentSpeedMs = Math.Max(desiredSpeedMs, r.CurrentSpeedMs - 13.0f * dt);
             gas = 0;
         }
         else if (desiredSpeedMs > r.CurrentSpeedMs + 0.4f)
         {
             float speedRatio = Math.Clamp(r.CurrentSpeedMs / MathF.Max(45f, maxMs), 0f, 1f);
-            float baseAccel = r.IsPolice ? 9.6f : 8.4f;
+            float baseAccel = (r.IsLawEnforcement && r.Pursuing) ? 9.8f : (r.IsLawEnforcement ? 4.8f : 8.4f);
             float accelRate = (baseAccel - 3.6f * speedRatio) * r.Aggression;
             r.CurrentSpeedMs = Math.Min(desiredSpeedMs, r.CurrentSpeedMs + accelRate * dt);
             gas = 255;
@@ -874,27 +1073,32 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         {
             float liftRate = r.DriveMode == RacerDriveMode.LiftOff ? 5.2f : 3.2f;
             r.CurrentSpeedMs = Math.Max(desiredSpeedMs, r.CurrentSpeedMs - liftRate * dt);
-            gas = r.DriveMode == RacerDriveMode.LiftOff ? (byte)85 : (byte)200;
+            gas = (r.IsLawEnforcement && !r.Pursuing) ? (byte)110 : (r.DriveMode == RacerDriveMode.LiftOff ? (byte)85 : (byte)200);
         }
 
-        // 5. Advance real Catmull-Rom lane splines in parallel — WITH HARD ANTI-CLIP BUMPER GUARD!
+        // HARD ANTI-CLIP GUARD: clamp forward movement AND cancel/pause lateral blend if blocked!
         float moveMeters = r.CurrentSpeedMs * dt;
-        var guardObs = FindClosestObstacleAhead(
-            r.SmoothPos,
-            SafeNormalizeXZ(r.SmoothHeading),
-            new Vector3(-SafeNormalizeXZ(r.SmoothHeading).Z, 0f, SafeNormalizeXZ(r.SmoothHeading).X),
-            r,
-            anchor);
-        if (guardObs.Found && guardObs.BumperGapMeters <= moveMeters + 0.35f && guardObs.SpeedMs < r.CurrentSpeedMs + 1f)
+        bool guardClamped = false;
+        if (bodyObs.Found && bodyObs.BumperGapMeters <= moveMeters + 0.5f && bodyObs.SpeedMs < r.CurrentSpeedMs + 1.5f)
         {
-            // Physically cap forward step so we can NEVER pass through the bumper of a traffic car ahead!
-            float maxSafeMove = Math.Max(0f, Math.Min(guardObs.BumperGapMeters - 0.15f, guardObs.SpeedMs * dt));
+            float maxSafeMove = Math.Max(0f, Math.Min(bodyObs.BumperGapMeters - 0.25f, bodyObs.SpeedMs * dt));
             moveMeters = Math.Min(moveMeters, maxSafeMove);
-            r.CurrentSpeedMs = Math.Min(r.CurrentSpeedMs, Math.Max(0f, guardObs.SpeedMs));
+            r.CurrentSpeedMs = Math.Min(r.CurrentSpeedMs, Math.Max(0f, bodyObs.SpeedMs));
             braking = true;
             gas = 0;
             r.WeaveCooldownSec = 0f;
+            guardClamped = true;
         }
+
+        if (r.ChangingLane && targetBlocked && r.LaneBlend < 0.45f)
+        {
+            // Abort unsafe lane change smoothly back onto primary lane instead of sliding sideways into a car!
+            r.ChangingLane = false;
+            r.LaneBlend = 1f;
+            r.IndicatorFlag = 0;
+            r.WeaveCooldownSec = 0.6f;
+        }
+
         Vector3 prevPos = r.SmoothPos;
         Vector3 targetPos;
         Vector3 roadTangent;
@@ -907,50 +1111,39 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
 
             if (!okTo)
             {
-                // Target lane ended unexpectedly -> stay strictly on primary real lane!
                 r.ChangingLane = false;
                 r.LaneBlend = 1f;
                 r.IndicatorFlag = 0;
-                if (!okFrom)
-                {
-                    r.Spawned = false;
-                    return;
-                }
+                if (!okFrom) { r.Spawned = false; return; }
                 var e = r.PrimaryLane.Evaluate();
-                targetPos = e.Position;
-                roadTangent = e.Tangent;
-                roadCamber = e.Camber;
+                targetPos = e.Position; roadTangent = e.Tangent; roadCamber = e.Camber;
             }
             else if (!okFrom)
             {
-                // Source lane merged out -> swap cleanly onto target lane (bit-exact continuity!)
                 r.ChangingLane = false;
                 r.LaneBlend = 1f;
                 (r.PrimaryLane, r.TargetLane) = (r.TargetLane, r.PrimaryLane);
                 r.IndicatorFlag = 0;
                 var e = r.PrimaryLane.Evaluate();
-                targetPos = e.Position;
-                roadTangent = e.Tangent;
-                roadCamber = e.Camber;
+                targetPos = e.Position; roadTangent = e.Tangent; roadCamber = e.Camber;
             }
             else
             {
-                r.LaneBlend += dt / MathF.Max(0.95f, r.LaneChangeDurationSec);
+                if (!guardClamped && !targetBlocked)
+                {
+                    r.LaneBlend += dt / MathF.Max(0.95f, r.LaneChangeDurationSec);
+                }
                 if (r.LaneBlend >= 1f)
                 {
-                    // Finished lane change cleanly: swap cursors for bit-exact C1 continuity!
                     r.ChangingLane = false;
                     r.LaneBlend = 1f;
                     (r.PrimaryLane, r.TargetLane) = (r.TargetLane, r.PrimaryLane);
                     r.IndicatorFlag = 0;
                     var e = r.PrimaryLane.Evaluate();
-                    targetPos = e.Position;
-                    roadTangent = e.Tangent;
-                    roadCamber = e.Camber;
+                    targetPos = e.Position; roadTangent = e.Tangent; roadCamber = e.Camber;
                 }
                 else
                 {
-                    // Quintic smootherstep: zero velocity AND zero acceleration jump at both ends!
                     float b = r.LaneBlend;
                     float s = b * b * b * (b * (b * 6f - 15f) + 10f);
                     var eFrom = r.PrimaryLane.Evaluate();
@@ -963,15 +1156,17 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         }
         else
         {
-            if (!r.PrimaryLane.Advance(moveMeters))
-            {
-                r.Spawned = false;
-                return;
-            }
+            if (!r.PrimaryLane.Advance(moveMeters)) { r.Spawned = false; return; }
             var e = r.PrimaryLane.Evaluate();
-            targetPos = e.Position;
-            roadTangent = e.Tangent;
-            roadCamber = e.Camber;
+            targetPos = e.Position; roadTangent = e.Tangent; roadCamber = e.Camber;
+        }
+
+        // Post-step world-space overlap veto: never land inside a traffic car ahead!
+        if (IsInsideTrafficAhead(targetPos, prevPos, headXZ, headRight))
+        {
+            targetPos = prevPos;
+            braking = true;
+            gas = 0;
         }
 
         if (r.IndicatorTimerSec > 0f)
@@ -980,7 +1175,6 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
             if (r.IndicatorTimerSec <= 0f) r.IndicatorFlag = 0;
         }
 
-        // Smooth heading direction from actual motion vector blended with Catmull-Rom road tangent (ZERO yaw snaps!)
         Vector3 moveDelta = targetPos - prevPos;
         Vector3 rawHeading = moveDelta.LengthSquared() > 0.0025f
             ? SafeNormalize(Vector3.Lerp(roadTangent, SafeNormalize(moveDelta), 0.48f))
@@ -991,7 +1185,6 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         r.SmoothCamber += (roadCamber - r.SmoothCamber) * headSmooth;
         r.SmoothPos = targetPos;
 
-        // Subtle steering wheel visual angle during lane change
         float targetSteer = 0f;
         if (r.ChangingLane)
         {
@@ -1002,6 +1195,26 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         r.SmoothSteer += (targetSteer - r.SmoothSteer) * headSmooth;
 
         WriteCarStatus(r, r.SmoothPos, r.SmoothHeading, r.CurrentSpeedMs, r.SmoothCamber, braking, gas, MathF.Abs(longDistToPlayer), nowMs);
+    }
+
+    private bool IsInsideTrafficAhead(Vector3 candidate, Vector3 prev, Vector3 fwd, Vector3 right)
+    {
+        for (int i = 0; i < _trafficStates.Count; i++)
+        {
+            var tp = _trafficStates[i].Status.Position;
+            var relPrev = tp - prev;
+            if (MathF.Abs(relPrev.Y) > 3.5f) continue;
+            float prevAlong = Vector3.Dot(relPrev, fwd);
+            if (prevAlong <= 0.5f) continue; // Ignore cars already behind us
+            var relNew = tp - candidate;
+            float newAlong = Vector3.Dot(relNew, fwd);
+            float newLat = MathF.Abs(Vector3.Dot(relNew, right));
+            if (newAlong > -0.5f && newAlong < 5.0f && newLat < 2.35f)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void WriteCarStatus(
@@ -1049,20 +1262,26 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         st.Gas = gas;
 
         CarStatusFlags flags = CarStatusFlags.LightsOn | (braking ? CarStatusFlags.BrakeLightsOn : 0);
-        if (r.IsPolice)
+        if (r.IsLawEnforcement && r.Pursuing)
         {
-            // Flashing police emergency lights strobe (wig-wag high beams + alternating indicators + hazards + horn blips)
-            bool flashHighBeam = ((nowMs / 180) + r.CrewIndex) % 2 == 0;
-            bool flashLeft = ((nowMs / 240) + r.CrewIndex) % 2 == 0;
-            if (!flashHighBeam) flags |= CarStatusFlags.HighBeamsOff;
-            flags |= CarStatusFlags.HazardsOn | (flashLeft ? CarStatusFlags.IndicateLeft : CarStatusFlags.IndicateRight);
-            if (absDistToPlayer < 40f && (nowMs % 3000) < 350)
+            // Authentic emergency double-flash strobe (wig-wag high beams + hazards + alternating indicators + rear brake flash + horn)
+            long strobePhase = (nowMs + r.CrewIndex * 160) % 640;
+            bool doubleFlashHigh = strobePhase < 95 || (strobePhase >= 190 && strobePhase < 285);
+            if (!doubleFlashHigh) flags |= CarStatusFlags.HighBeamsOff;
+            bool leftPhase = ((nowMs / 140) + r.CrewIndex) % 2 == 0;
+            flags |= CarStatusFlags.HazardsOn | (leftPhase ? CarStatusFlags.IndicateLeft : CarStatusFlags.IndicateRight);
+            if (strobePhase >= 340 && strobePhase < 430)
+            {
+                flags |= CarStatusFlags.BrakeLightsOn;
+            }
+            if (absDistToPlayer < 48f && (nowMs % 1800) < 280)
             {
                 flags |= CarStatusFlags.Horn;
             }
         }
         else
         {
+            // Patrolling police, undercover Phantoms & racers use normal street lights!
             flags |= CarStatusFlags.HighBeamsOff | r.IndicatorFlag;
         }
         st.StatusFlag = flags;
@@ -1070,34 +1289,24 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         SetHasUpdateToSend?.Invoke(r.Car, true);
     }
 
-    /// <summary>
-    /// Returns ONLY immediate real left/right highway lanes on the same deck, same direction,
-    /// and realistic highway lane spacing (2.2m..4.6m) so racers NEVER cut across walls or dividers.
-    /// </summary>
     private void CollectSafeAdjacentLanes(int pointId, List<int> outNeighbors)
     {
         outNeighbors.Clear();
         if (pointId < 0) return;
         var pts = _spline!.Points;
         ref readonly var cur = ref pts[pointId];
-
-        if (IsValidAdjacentLane(pointId, cur.LeftId))
-            outNeighbors.Add(cur.LeftId);
-        if (IsValidAdjacentLane(pointId, cur.RightId))
-            outNeighbors.Add(cur.RightId);
+        if (IsValidAdjacentLane(pointId, cur.LeftId)) outNeighbors.Add(cur.LeftId);
+        if (IsValidAdjacentLane(pointId, cur.RightId)) outNeighbors.Add(cur.RightId);
     }
 
     private bool IsValidAdjacentLane(int fromId, int toId)
     {
         if (fromId < 0 || toId < 0 || fromId == toId) return false;
         var pts = _spline!.Points;
-        var ops = _spline.Operations;
-        if (!ops.IsSameDirection(fromId, toId)) return false;
-
+        if (!_spline.Operations.IsSameDirection(fromId, toId)) return false;
         Vector3 a = pts[fromId].Position;
         Vector3 b = pts[toId].Position;
         if (MathF.Abs(b.Y - a.Y) > 1.2f) return false;
-
         float dx = b.X - a.X;
         float dz = b.Z - a.Z;
         float horizDistSq = dx * dx + dz * dz;
@@ -1118,7 +1327,7 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         return true;
     }
 
-    private int PickRealValidLanePoint(int basePointId, RacerRuntimeState self, EntryCar anchor)
+    private int PickTrafficFreeLanePoint(int basePointId, RacerRuntimeState self, EntryCar anchor)
     {
         var ops = _spline!.Operations;
         var pts = ops.Points;
@@ -1134,9 +1343,8 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                 valid.Add(l);
             }
         }
-        if (valid.Count == 0) return basePointId;
+        if (valid.Count == 0) return -1;
 
-        // Prefer a traffic-free lane at spawn so cars NEVER spawn inside a traffic car!
         for (int offset = 0; offset < valid.Count; offset++)
         {
             int candidate = valid[(self.CrewIndex + offset) % valid.Count];
@@ -1148,7 +1356,7 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                 return candidate;
             }
         }
-        return valid[self.CrewIndex % valid.Count];
+        return -1; // Retry next tick rather than spawning inside a traffic car
     }
 
     private ObstacleHit FindClosestObstacleAhead(
@@ -1162,17 +1370,16 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         float bestSpeed = 999f;
         bool found = false;
 
-        // 1. All active AI traffic cars (center-to-center bumper buffer = 5.6m, lateral = 2.45m for trucks/buses!)
         for (int i = 0; i < _trafficStates.Count; i++)
         {
             var ai = _trafficStates[i];
             var rel = ai.Status.Position - origin;
             if (MathF.Abs(rel.Y) > 3.5f) continue;
             float along = Vector3.Dot(rel, fwd);
-            if (along < -1.0f) continue;
-            if (MathF.Abs(Vector3.Dot(rel, right)) >= 2.45f) continue;
+            if (along < -0.5f) continue;
+            if (MathF.Abs(Vector3.Dot(rel, right)) >= 2.65f) continue;
 
-            float gap = along - 5.6f;
+            float gap = along - 6.0f;
             if (gap < bestGap)
             {
                 bestGap = gap;
@@ -1181,28 +1388,25 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
             }
         }
 
-        // 2. Player car (police follow slightly closer behind bumper than racers!)
+        // Check ALL players (don't plow through friends either!)
+        for (int i = 0; i < _players.Count; i++)
         {
-            var rel = anchor.Status.Position - origin;
-            if (MathF.Abs(rel.Y) <= 3.5f)
+            var p = _players[i];
+            var rel = p.Status.Position - origin;
+            if (MathF.Abs(rel.Y) > 3.5f) continue;
+            float along = Vector3.Dot(rel, fwd);
+            if (along < -0.5f) continue;
+            if (MathF.Abs(Vector3.Dot(rel, right)) >= 2.45f) continue;
+            float buf = (self.IsLawEnforcement && self.Pursuing && p == anchor) ? 7.5f : 5.8f;
+            float gap = along - buf;
+            if (gap < bestGap)
             {
-                float along = Vector3.Dot(rel, fwd);
-                float lat = MathF.Abs(Vector3.Dot(rel, right));
-                float playerBuf = self.IsPolice ? 7.2f : 5.6f;
-                if (along >= -1.0f && lat < 2.4f)
-                {
-                    float gap = along - playerBuf;
-                    if (gap < bestGap)
-                    {
-                        bestGap = gap;
-                        bestSpeed = MathF.Max(0f, anchor.Status.Velocity.Length());
-                        found = true;
-                    }
-                }
+                bestGap = gap;
+                bestSpeed = MathF.Max(0f, p.Status.Velocity.Length());
+                found = true;
             }
         }
 
-        // 3. Other street racers & police units
         for (int i = 0; i < _racers.Count; i++)
         {
             var other = _racers[i];
@@ -1210,9 +1414,9 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
             var rel = other.SmoothPos - origin;
             if (MathF.Abs(rel.Y) > 3.5f) continue;
             float along = Vector3.Dot(rel, fwd);
-            if (along >= -0.5f && MathF.Abs(Vector3.Dot(rel, right)) < 2.35f)
+            if (along >= -0.5f && MathF.Abs(Vector3.Dot(rel, right)) < 2.4f)
             {
-                float gap = along - 5.3f;
+                float gap = along - 5.6f;
                 if (gap < bestGap)
                 {
                     bestGap = gap;
@@ -1236,13 +1440,17 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         {
             var rel = _trafficStates[i].Status.Position - candidatePos;
             if (MathF.Abs(rel.Y) > 3.5f) continue;
-            if (MathF.Abs(Vector3.Dot(rel, fwd)) < 9.5f && MathF.Abs(Vector3.Dot(rel, right)) < 2.35f)
+            if (MathF.Abs(Vector3.Dot(rel, fwd)) < 11.5f && MathF.Abs(Vector3.Dot(rel, right)) < 2.5f)
                 return false;
         }
 
+        for (int i = 0; i < _players.Count; i++)
         {
-            var rel = anchor.Status.Position - candidatePos;
-            if (MathF.Abs(rel.Y) <= 3.5f && MathF.Abs(Vector3.Dot(rel, fwd)) < 9.5f && MathF.Abs(Vector3.Dot(rel, right)) < 2.4f)
+            var p = _players[i];
+            var rel = p.Status.Position - candidatePos;
+            if (MathF.Abs(rel.Y) > 3.5f) continue;
+            float lon = (p == anchor && self.IsLawEnforcement) ? 10.5f : 10.0f;
+            if (MathF.Abs(Vector3.Dot(rel, fwd)) < lon && MathF.Abs(Vector3.Dot(rel, right)) < 2.45f)
                 return false;
         }
 
@@ -1252,7 +1460,7 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
             if (other == self || !other.Spawned) continue;
             var rel = other.SmoothPos - candidatePos;
             if (MathF.Abs(rel.Y) > 3.5f) continue;
-            if (MathF.Abs(Vector3.Dot(rel, fwd)) < 8.5f && MathF.Abs(Vector3.Dot(rel, right)) < 2.25f)
+            if (MathF.Abs(Vector3.Dot(rel, fwd)) < 9.5f && MathF.Abs(Vector3.Dot(rel, right)) < 2.3f)
                 return false;
         }
 
@@ -1272,6 +1480,23 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
             if (prev < 0 || !ops.IsSameDirection(cur, prev)) break;
             left -= MathF.Max(0.5f, Vector3.Distance(pts[cur].Position, pts[prev].Position));
             cur = prev;
+        }
+        return cur;
+    }
+
+    private int WalkForwardSameDirection(int startPointId, float meters)
+    {
+        var pts = _spline!.Points;
+        var ops = _spline.Operations;
+        int cur = startPointId;
+        float left = meters;
+        int guard = 0;
+        while (left > 0f && guard++ < 400)
+        {
+            int nxt = pts[cur].NextId;
+            if (nxt < 0 || !ops.IsSameDirection(cur, nxt)) break;
+            left -= MathF.Max(0.5f, Vector3.Distance(pts[cur].Position, pts[nxt].Position));
+            cur = nxt;
         }
         return cur;
     }

@@ -912,6 +912,7 @@ mod tests {
             class: String::new(),
             skins: vec!["white".into(), "black".into(), "red".into()],
             tags: Vec::new(),
+            online_locked: false,
         }
     }
 

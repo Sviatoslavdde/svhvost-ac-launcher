@@ -354,6 +354,7 @@ pub fn scan_cars(ac_root: &Path) -> Vec<CarInfo> {
         skins.sort();
 
         cars.push(CarInfo {
+            online_locked: detect_online_throttle_lock(&car_path, &car_id),
             id: car_id,
             name,
             brand,
@@ -367,6 +368,198 @@ pub fn scan_cars(ac_root: &Path) -> Vec<CarInfo> {
     cars
 }
 
+fn acd_key(folder_name: &str) -> Vec<u8> {
+    let b = folder_name.as_bytes();
+    let n = b.len();
+    let mut k1: i32 = 0;
+    for &c in b {
+        k1 = k1.wrapping_add(c as i32);
+    }
+    let mut k2: i32 = 0;
+    let mut i = 0;
+    while i + 1 < n {
+        k2 = k2.wrapping_mul(b[i] as i32).wrapping_sub(b[i + 1] as i32);
+        i += 2;
+    }
+    let mut k3: i32 = 0;
+    i = 1;
+    while i + 3 < n {
+        let denom = (b[i + 1] as i32).wrapping_add(0x1b);
+        if denom != 0 {
+            k3 = k3
+                .wrapping_mul(b[i] as i32)
+                .wrapping_div(denom)
+                .wrapping_sub(0x1b)
+                .wrapping_sub(b[i - 1] as i32);
+        }
+        i += 3;
+    }
+    let mut k4: i32 = 0x1683;
+    for &c in b.iter().skip(1) {
+        k4 = k4.wrapping_sub(c as i32);
+    }
+    let mut k5: i32 = 0x42;
+    i = 1;
+    while i + 4 < n {
+        k5 = (b[i] as i32)
+            .wrapping_add(0x0f)
+            .wrapping_mul(k5)
+            .wrapping_mul((b[i - 1] as i32).wrapping_add(0x0f))
+            .wrapping_add(0x16);
+        i += 4;
+    }
+    let mut k6: i32 = 0x65;
+    i = 0;
+    while i + 2 < n {
+        k6 = k6.wrapping_sub(b[i] as i32);
+        i += 2;
+    }
+    let mut k7: i32 = 0xab;
+    i = 0;
+    while i + 2 < n {
+        let d = b[i] as i32;
+        if d != 0 {
+            k7 %= d;
+        }
+        i += 2;
+    }
+    let mut k8: i32 = 0xab;
+    i = 0;
+    while i + 1 < n {
+        let d = b[i] as i32;
+        if d != 0 {
+            k8 = k8.wrapping_div(d).wrapping_add(b[i + 1] as i32);
+        }
+        i += 1;
+    }
+    format!(
+        "{}-{}-{}-{}-{}-{}-{}-{}",
+        k1 & 0xff,
+        k2 & 0xff,
+        k3 & 0xff,
+        k4 & 0xff,
+        k5 & 0xff,
+        k6 & 0xff,
+        k7 & 0xff,
+        k8 & 0xff
+    )
+    .into_bytes()
+}
+
+fn script_has_online_throttle_lock(src: &str) -> bool {
+    src.contains("ACI_ENTITLEMENTS")
+        || (src.contains("onlineExtras") && (src.contains(".gas=0") || src.contains(".gas = 0")))
+}
+
+/// Read-only check for cars that embed an `ACI_ENTITLEMENTS` (or `onlineExtras` gas=0)
+/// Lua check in `data/script.lua` or `data.acd`. Never modifies any car file.
+pub fn detect_online_throttle_lock(car_path: &Path, car_id: &str) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const MAX_SCRIPT_BYTES: u64 = 512 * 1024;
+    let unpacked = car_path.join("data").join("script.lua");
+    if unpacked.is_file() {
+        if let Ok(f) = fs::File::open(&unpacked) {
+            let mut buf = String::new();
+            if f.take(MAX_SCRIPT_BYTES).read_to_string(&mut buf).is_ok() {
+                return script_has_online_throttle_lock(&buf);
+            }
+        }
+        return false;
+    }
+
+    let acd_path = car_path.join("data.acd");
+    let Ok(mut f) = fs::File::open(&acd_path) else {
+        return false;
+    };
+    let Ok(file_len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if file_len < 8 {
+        return false;
+    }
+
+    let mut hdr = [0u8; 4];
+    if f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    let first = i32::from_le_bytes(hdr);
+    let mut pos: u64 = if first == -1111 {
+        if f.seek(SeekFrom::Start(8)).is_err() {
+            return false;
+        }
+        8
+    } else {
+        if f.seek(SeekFrom::Start(0)).is_err() {
+            return false;
+        }
+        0
+    };
+
+    while pos.saturating_add(8) <= file_len {
+        if f.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        pos += 4;
+        let name_len = i32::from_le_bytes(hdr);
+        if name_len <= 0 || name_len > 200 {
+            break;
+        }
+        let nl = name_len as u64;
+        if pos.saturating_add(nl).saturating_add(4) > file_len {
+            break;
+        }
+        let mut name_buf = vec![0u8; nl as usize];
+        if f.read_exact(&mut name_buf).is_err() {
+            break;
+        }
+        pos += nl;
+
+        if f.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        pos += 4;
+        let data_len = i32::from_le_bytes(hdr);
+        if data_len < 0 {
+            break;
+        }
+        let dl = data_len as u64;
+        let Some(stride_bytes) = dl.checked_mul(4) else {
+            break;
+        };
+        if pos.saturating_add(stride_bytes) > file_len {
+            break;
+        }
+
+        let name = String::from_utf8_lossy(&name_buf);
+        if name.eq_ignore_ascii_case("script.lua") {
+            if dl == 0 || dl > MAX_SCRIPT_BYTES {
+                return false;
+            }
+            let key = acd_key(car_id);
+            if key.is_empty() {
+                return false;
+            }
+            let mut enc = vec![0u8; stride_bytes as usize];
+            if f.read_exact(&mut enc).is_err() {
+                return false;
+            }
+            let mut raw = vec![0u8; dl as usize];
+            for (i, out) in raw.iter_mut().enumerate() {
+                *out = enc[i * 4].wrapping_sub(key[i % key.len()]);
+            }
+            let src = String::from_utf8_lossy(&raw);
+            return script_has_online_throttle_lock(&src);
+        }
+
+        if f.seek(SeekFrom::Current(stride_bytes as i64)).is_err() {
+            break;
+        }
+        pos += stride_bytes;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,5 +570,19 @@ mod tests {
         let parsed = parse_ac_json(messy).expect("should parse messy AC json");
         assert_eq!(parsed["brand"], "Toyota");
         assert_eq!(parsed["tags"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn detects_aci_online_throttle_lock_patterns() {
+        assert!(script_has_online_throttle_lock(
+            "local x = ac.INIConfig.onlineExtras(); cT:get('ACI_ENTITLEMENTS', id)"
+        ));
+        assert!(script_has_online_throttle_lock(
+            "if ac.INIConfig.onlineExtras() == nil then ac.accessCarPhysics().gas=0 end"
+        ));
+        assert!(!script_has_online_throttle_lock(
+            "function script.update(dt) local rpm = car.rpm end"
+        ));
+        assert!(!acd_key("nohesi_toyota_supra_mk5").is_empty());
     }
 }

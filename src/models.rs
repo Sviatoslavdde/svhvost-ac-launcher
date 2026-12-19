@@ -56,6 +56,10 @@ pub struct CarInfo {
     pub class: String,
     pub skins: Vec<String>,
     pub tags: Vec<String>,
+    /// True when the car ships a `script.lua` containing `ACI_ENTITLEMENTS` / onlineExtras
+    /// server-IP entitlement checks that force throttle to 0 on private/Radmin/LAN servers.
+    #[serde(default)]
+    pub online_locked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

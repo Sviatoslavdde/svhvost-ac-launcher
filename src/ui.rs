@@ -435,6 +435,29 @@ impl AcLauncherApp {
             }
         }
 
+        // Warn immediately if any selected player car ships an ACI_ENTITLEMENTS online throttle lock.
+        let locked_player_cars: Vec<String> = self
+            .profile
+            .car_slots
+            .iter()
+            .filter(|s| !s.is_traffic && s.count > 0)
+            .filter(|s| {
+                self.cars
+                    .iter()
+                    .any(|c| c.id == s.car_id && c.online_locked)
+            })
+            .map(|s| s.car_id.clone())
+            .collect();
+        if !locked_player_cars.is_empty() {
+            self.runner.push_log(
+                LogLevel::Warn,
+                format!(
+                    "Online throttle lock detected (ACI_ENTITLEMENTS): {}. These mods drive offline but force gas=0 on private/Radmin/LAN servers. Pick Kunos or unlocked mod cars instead.",
+                    locked_player_cars.join(", ")
+                ),
+            );
+        }
+
         let mut fallback_no_ai_warning: Option<String> = None;
 
         if self.auto_sync_before_start
@@ -1737,6 +1760,7 @@ impl AcLauncherApp {
 
                 // Row: Player cars
                 let mut remove_idx: Option<usize> = None;
+                let mut locked_names: Vec<String> = Vec::new();
                 settings_row(ui, "Player Cars", |ui| {
                     if ui.add(secondary_button("Edit Cars", 28.0)).clicked() {
                         self.active_tab = ActiveTab::CarsAndMods;
@@ -1747,18 +1771,36 @@ impl AcLauncherApp {
                             continue;
                         }
                         count += 1;
+                        let is_locked = self
+                            .cars
+                            .iter()
+                            .any(|c| c.id == slot.car_id && c.online_locked);
+                        if is_locked {
+                            locked_names.push(slot.display_name.clone());
+                        }
                         egui::Frame::NONE
-                            .fill(BG_CONTROL)
-                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .fill(if is_locked { AMBER_SOFT } else { BG_CONTROL })
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                if is_locked { AMBER } else { BORDER_SUBTLE },
+                            ))
                             .corner_radius(14.0)
                             .inner_margin(egui::Margin::symmetric(10, 4))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
+                                    if is_locked {
+                                        paint_dot(ui, 3.0, AMBER);
+                                    }
                                     ui.label(
                                         egui::RichText::new(&slot.display_name)
                                             .size(12.0)
-                                            .color(TEXT_PRIMARY),
-                                    );
+                                            .color(if is_locked { AMBER } else { TEXT_PRIMARY }),
+                                    )
+                                    .on_hover_text(if is_locked {
+                                        "ACI_ENTITLEMENTS lock: works in single-player, zeroes throttle on private/Radmin/LAN servers."
+                                    } else {
+                                        ""
+                                    });
                                     if ui
                                         .add(
                                             egui::Button::new(
@@ -1779,6 +1821,17 @@ impl AcLauncherApp {
                         ui.label(egui::RichText::new("None selected").size(12.0).color(AMBER));
                     }
                 });
+                if !locked_names.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Warning: {} has an ACI_ENTITLEMENTS online lock (zero throttle on private/Radmin servers). Switch to Kunos or unlocked mods.",
+                            locked_names.join(", ")
+                        ))
+                        .size(11.5)
+                        .color(AMBER),
+                    );
+                }
                 if let Some(i) = remove_idx {
                     self.profile.car_slots.remove(i);
                 }
@@ -1915,12 +1968,22 @@ impl AcLauncherApp {
                         }
                         for c in filtered.iter().take(200) {
                             ui.horizontal(|ui| {
+                                if c.online_locked {
+                                    status_pill(ui, "LOCKED", AMBER, AMBER_SOFT);
+                                }
                                 ui.label(
-                                    egui::RichText::new(truncate_str(&c.name, 28))
+                                    egui::RichText::new(truncate_str(&c.name, 26))
                                         .size(12.5)
                                         .color(TEXT_PRIMARY),
                                 )
-                                .on_hover_text(&c.id);
+                                .on_hover_text(if c.online_locked {
+                                    format!(
+                                        "{}\nOnline-locked (ACI_ENTITLEMENTS): zeroes throttle on private/Radmin/LAN servers. Works offline only.",
+                                        c.id
+                                    )
+                                } else {
+                                    c.id.clone()
+                                });
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -2021,6 +2084,12 @@ impl AcLauncherApp {
                                             status_pill(ui, slot.role.label(), fg, bg);
                                         } else {
                                             status_pill(ui, "Player", ACCENT, ACCENT_SOFT);
+                                            if cars_ref
+                                                .iter()
+                                                .any(|c| c.id == slot.car_id && c.online_locked)
+                                            {
+                                                status_pill(ui, "LOCKED", AMBER, AMBER_SOFT);
+                                            }
                                         }
                                         ui.label(
                                             egui::RichText::new(truncate_str(&slot.display_name, 30))

@@ -342,8 +342,8 @@ pub fn generate_all_configs_with_cars(
     profile: &ServerProfile,
     installed_cars: &[CarInfo],
 ) -> GeneratedConfigs {
-    let cars_list = collect_required_cars(profile);
-    let cars_joined = cars_list.join(";");
+    let mut cars_set: BTreeSet<String> = collect_required_cars(profile).into_iter().collect();
+    let cars_list_initial: Vec<String> = cars_set.iter().cloned().collect();
 
     // Separate player slots & traffic slots
     let player_slots: Vec<_> = profile
@@ -405,7 +405,10 @@ pub fn generate_all_configs_with_cars(
     // 1. Human player slots
     let mut active_player_slots: u32 = 0;
     if player_slots.is_empty() {
-        let fallback_car = cars_list.first().map(|s| s.as_str()).unwrap_or("abarth500");
+        let fallback_car = cars_list_initial
+            .first()
+            .map(|s| s.as_str())
+            .unwrap_or("abarth500");
         for _ in 0..profile.max_clients.clamp(1, 32) {
             entry_list.push_str(&format!(
                 "[CAR_{}]\nMODEL={}\nSKIN=\nSPECTATOR_MODE=0\nDRIVERNAME=\nTEAM=\nGUID=\nBALLAST=0\nRESTRICTOR=0\n\n",
@@ -544,9 +547,9 @@ pub fn generate_all_configs_with_cars(
             }
         } else {
             // Fallback to player cars if no dedicated traffic car was marked
-            let total_weight = cars_list.len().max(1) as u32;
-            for (i, car_id) in cars_list.iter().enumerate() {
-                let share = if i + 1 == cars_list.len() {
+            let total_weight = cars_list_initial.len().max(1) as u32;
+            for (i, car_id) in cars_list_initial.iter().enumerate() {
+                let share = if i + 1 == cars_list_initial.len() {
                     target_slots.saturating_sub(allocated)
                 } else {
                     ((target_slots as f32) / (total_weight as f32)).round() as u32
@@ -601,6 +604,7 @@ pub fn generate_all_configs_with_cars(
                     police_skin_base.to_string()
                 };
                 let reserved_guid = 76561199999100001u64 + i as u64;
+                cars_set.insert(police_car_id.clone());
                 entry_list.push_str(&format!(
                     "[CAR_{}]\nMODEL={}\nSKIN={}\nSPECTATOR_MODE=0\nDRIVERNAME=\nTEAM=\nGUID={}\nBALLAST=0\nRESTRICTOR=0\n\n",
                     car_idx, police_car_id, police_skin, reserved_guid
@@ -637,6 +641,7 @@ pub fn generate_all_configs_with_cars(
                     p_skin_base.to_string()
                 };
                 let reserved_guid = 76561199999200001u64 + i as u64;
+                cars_set.insert(p_car_id.clone());
                 entry_list.push_str(&format!(
                     "[CAR_{}]\nMODEL={}\nSKIN={}\nSPECTATOR_MODE=0\nDRIVERNAME=\nTEAM=\nGUID={}\nBALLAST=0\nRESTRICTOR=0\n\n",
                     car_idx, p_car_id, p_skin, reserved_guid
@@ -648,6 +653,8 @@ pub fn generate_all_configs_with_cars(
         }
     }
 
+    let cars_list: Vec<String> = cars_set.into_iter().collect();
+    let cars_joined = cars_list.join(";");
     let total_max_clients = active_player_slots.max(profile.max_clients) + active_ai_slots;
     let damage_mult = if profile.photo_friends.enable_photo_mode
         && profile.photo_friends.disable_damage_for_photos
@@ -728,7 +735,7 @@ MAX_CLIENTS={max_clients}
 UDP_PLUGIN_LOCAL_PORT=0
 UDP_PLUGIN_ADDRESS=
 AUTH_PLUGIN_ADDRESS=
-LEGAL_TYRES=SV;ST;SM;S;M;H;SS;SH;HR
+LEGAL_TYRES=
 TIME_OF_DAY_MULT={tod_mult:.2}
 NUM_THREADS={threads}
 WELCOME_MESSAGE=
@@ -1441,6 +1448,7 @@ mod tests {
             class: String::new(),
             skins: skins.into_iter().map(String::from).collect(),
             tags: Vec::new(),
+            online_locked: false,
         };
         let cars = vec![
             mk(
@@ -1558,5 +1566,27 @@ mod tests {
         assert_eq!(cfgs.police_session_ids.len(), 100);
         assert_eq!(cfgs.phantom_session_ids.len(), 50);
         assert!(cfgs.active_player_slots + cfgs.active_ai_slots <= 250);
+    }
+
+    #[test]
+    fn leaves_legal_tyres_empty_and_syncs_auto_police_into_cars_list() {
+        let auto_cop = CarInfo {
+            id: "srp_auto_interceptor".into(),
+            name: "SRP Auto Interceptor".into(),
+            brand: String::new(),
+            class: String::new(),
+            skins: vec!["police_black".into()],
+            tags: Vec::new(),
+            online_locked: false,
+        };
+        let mut profile = ServerProfile::default();
+        profile.traffic.police_enabled = true;
+        profile.traffic.police_count = 2;
+        profile.traffic.police_car_ids.clear();
+
+        let cfgs = generate_all_configs_with_cars(&profile, &[auto_cop]);
+        assert!(cfgs.server_cfg_ini.contains("LEGAL_TYRES=\n"));
+        assert!(cfgs.entry_list_ini.contains("MODEL=srp_auto_interceptor"));
+        assert!(cfgs.server_cfg_ini.contains("srp_auto_interceptor"));
     }
 }

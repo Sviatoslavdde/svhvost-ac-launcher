@@ -1,6 +1,6 @@
 [package]
 name = "ac-server-launcher"
-version = "0.5.5"
+version = "0.5.6"
 edition = "2024"
 description = "Lightweight Rust launcher for Assetto Corsa & AssettoServer with Drag-and-Drop mods, auto-downloader, 3000 traffic presets, and photo mode"
 

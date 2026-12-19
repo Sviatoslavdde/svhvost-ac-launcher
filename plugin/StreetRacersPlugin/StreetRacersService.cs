@@ -33,7 +33,7 @@ public sealed class StreetRacersSettings
 
     public float PoliceTriggerSpeedKph { get; set; } = 100f;
     public float PoliceTriggerDistanceMeters { get; set; } = 150f;
-    public float PoliceMaxSpeedKph { get; set; } = 275f;
+    public float PoliceMaxSpeedKph { get; set; } = 218f;
 
     public float MinSpeedKph { get; set; } = 135f;
     public float MaxSpeedKph { get; set; } = 260f;

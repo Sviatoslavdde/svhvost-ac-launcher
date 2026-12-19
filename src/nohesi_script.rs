@@ -362,10 +362,10 @@ function script.draw3D()
     local redOn = (cycle < 0.09) or (cycle >= 0.16 and cycle < 0.25)
     local blueOn = (cycle >= 0.44 and cycle < 0.53) or (cycle >= 0.60 and cycle < 0.69)
 
-    local redBright = rgbm(22, 0.1, 0.14, 0.96)
-    local redDim = rgbm(2.5, 0.05, 0.06, 0.55)
-    local blueBright = rgbm(0.1, 0.45, 22, 0.96)
-    local blueDim = rgbm(0.05, 0.15, 2.5, 0.55)
+    local redBright = rgbm(6.5, 0.12, 0.14, 0.85)
+    local redDim = rgbm(1.0, 0.04, 0.05, 0.35)
+    local blueBright = rgbm(0.12, 0.42, 6.5, 0.85)
+    local blueDim = rgbm(0.04, 0.12, 1.0, 0.35)
 
     for i = 1, (sim.carsCount or 0) - 1 do
         if isLawCar(i) then
@@ -378,8 +378,8 @@ function script.draw3D()
                 local bOuter = roof + car.side * 0.46
                 local rCol = redOn and redBright or redDim
                 local bCol = blueOn and blueBright or blueDim
-                local rSize = redOn and 0.34 or 0.14
-                local bSize = blueOn and 0.34 or 0.14
+                local rSize = redOn and 0.24 or 0.10
+                local bSize = blueOn and 0.24 or 0.10
 
                 pcall(function()
                     if render.setBlendMode and render.BlendMode then
@@ -393,9 +393,9 @@ function script.draw3D()
                         if car.look then
                             local grille = car.position + car.up * 0.62 + car.look * 1.95
                             if redOn then
-                                render.debugPoint(grille - car.side * 0.32, 0.24, redBright)
+                                render.debugPoint(grille - car.side * 0.32, 0.16, redBright)
                             elseif blueOn then
-                                render.debugPoint(grille + car.side * 0.32, 0.24, blueBright)
+                                render.debugPoint(grille + car.side * 0.32, 0.16, blueBright)
                             end
                         end
                     end
@@ -412,9 +412,9 @@ function script.drawUI()
     local w = sim.windowWidth or 1920
     local h = sim.windowHeight or 1080
 
-    -- Smooth proximity falloff (vivid near bumper, soft atmospheric glint at 130m+)
+    -- Soft, subtle proximity falloff so reflections never overwhelm night driving
     local t = math.max(0, math.min(1, 1.0 - activeUnitDist / 165.0))
-    local strength = (t * t) * 0.34
+    local strength = (t * t) * 0.13
 
     -- Double-flash LED lightbar strobe cadence (red left, blue right)
     local cycle = simTime % 0.88
@@ -438,9 +438,9 @@ function script.drawUI()
 
     local rA = strength * redPulse
     local bA = strength * bluePulse
-    local edgeW = w * 0.27
-    local topH = h * 0.20
-    local botH = h * 0.14
+    local edgeW = w * 0.18
+    local topH = h * 0.12
+    local botH = h * 0.08
 
     if ui.drawRectFilledMultiColor then
         if rA > 0.004 then

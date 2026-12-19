@@ -1203,7 +1203,7 @@ Weather: {weather_preset}
         "PhantomNamePrefix": "Phantom",
         "PoliceTriggerSpeedKph": 100.0,
         "PoliceTriggerDistanceMeters": 150.0,
-        "PoliceMaxSpeedKph": 285.0,
+        "PoliceMaxSpeedKph": 218.0,
         "MinSpeedKph": 135.0,
         "MaxSpeedKph": 260.0,
         "RespawnBehindMeters": 130.0,

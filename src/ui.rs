@@ -479,7 +479,7 @@ impl AcLauncherApp {
                 && (self.profile.traffic.police_enabled || self.profile.traffic.phantoms_enabled));
         if need_script_srv && self.profile.engine == ServerEngine::AssettoServer {
             let sp = script_server_port(&self.profile);
-            match self.script_server.start(sp) {
+            match self.script_server.start(sp, srv_dir.clone()) {
                 Ok(p) => self.runner.push_log(
                     LogLevel::System,
                     format!("CSP script server active (port {}: HUD / police lightbars).", p),
@@ -1689,7 +1689,7 @@ impl AcLauncherApp {
                         if self.profile.traffic.police_enabled {
                             ui.add(
                                 egui::DragValue::new(&mut self.profile.traffic.police_count)
-                                    .range(1..=6)
+                                    .range(1..=100)
                                     .suffix(" units"),
                             );
                         }
@@ -1703,7 +1703,7 @@ impl AcLauncherApp {
                         if self.profile.traffic.phantoms_enabled {
                             ui.add(
                                 egui::DragValue::new(&mut self.profile.traffic.phantom_count)
-                                    .range(1..=6)
+                                    .range(1..=100)
                                     .suffix(" units"),
                             );
                         }
@@ -2538,7 +2538,7 @@ impl AcLauncherApp {
                         if self.profile.traffic.police_enabled {
                             ui.add(
                                 egui::DragValue::new(&mut self.profile.traffic.police_count)
-                                    .range(1..=6)
+                                    .range(1..=100)
                                     .suffix(" cops"),
                             );
                         }
@@ -2549,7 +2549,7 @@ impl AcLauncherApp {
                         if self.profile.traffic.phantoms_enabled {
                             ui.add(
                                 egui::DragValue::new(&mut self.profile.traffic.phantom_count)
-                                    .range(1..=6)
+                                    .range(1..=100)
                                     .suffix(" phantoms"),
                             );
                         }
@@ -2595,7 +2595,7 @@ impl AcLauncherApp {
                 settings_row(ui, "Police Cars", |ui| {
                     ui.add(
                         egui::DragValue::new(&mut self.profile.traffic.police_count)
-                            .range(1..=6)
+                            .range(1..=100)
                             .suffix(" units"),
                     );
                     let mut picked_cop: Option<String> = None;
@@ -2670,7 +2670,7 @@ impl AcLauncherApp {
                 settings_row(ui, "Phantom Cars", |ui| {
                     ui.add(
                         egui::DragValue::new(&mut self.profile.traffic.phantom_count)
-                            .range(1..=6)
+                            .range(1..=100)
                             .suffix(" units"),
                     );
                     let mut picked_ph: Option<String> = None;

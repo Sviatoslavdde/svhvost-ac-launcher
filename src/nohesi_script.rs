@@ -270,16 +270,36 @@ pub fn generate_police_siren_wav() -> Vec<u8> {
 }
 
 /// Native CSP Online Lua script rendering:
-/// - Immersive screen-edge red/blue double-flash strobe reflections (NO top text banner!)
+/// - Subtle screen-edge red/blue strobe reflections (NO top text banner!)
 /// - 3D red/blue rooftop & grille emergency LED bar on active pursuing Police & Phantom units
-/// - Proximity-scaled looping siren audio fetched from `/siren.wav` via `ui.MediaPlayer()`
-pub const POLICE_LIGHTS_LUA: &str = r#"-- AC Server Launcher: Police & Phantom Red/Blue Edge Strobes + Siren Audio (CSP Online Lua)
+/// - Soft proximity-scaled looping siren audio fetched from `/siren.wav` via `ui.MediaPlayer()`
+/// - Live Pursuit Survival Timer & Server Top Escapes Leaderboard polled from `/pursuit_state.json`
+pub const POLICE_LIGHTS_LUA: &str = r#"-- AC Server Launcher: Subtle Edge Strobes, Soft Siren & Live Pursuit Timer / Leaderboard
 local SIREN_URL = '__SIREN_URL__'
+local STATE_URL = '__STATE_URL__'
 local simTime = 0
 local activeUnitDist = 9999
 local activeRelSpeed = 0
+local activeChasers = 0
 local sirenPlayer = nil
 local sirenStarted = false
+
+local pollTimer = 0
+local serverActiveSec = 0
+local serverChasers = 0
+local isServerPursuit = false
+local leaderboard = {}
+local lastSeenTouchTs = 0
+local caughtFlashTimer = 0
+local caughtLastSec = 0
+local caughtBy = ''
+
+local function fmtTime(sec)
+    local t = math.max(0, math.floor((sec or 0) * 10 + 0.5))
+    local tenths = t % 10
+    local whole = math.floor(t / 10)
+    return string.format('%02d:%02d.%d', math.floor(whole / 60), whole % 60, tenths)
+end
 
 local function isLawCar(idx)
     local name = ac.getDriverName(idx)
@@ -302,21 +322,76 @@ local function ensureSiren()
     end
 end
 
+local function parsePursuitJson(body, myName)
+    if not body or #body == 0 then return end
+    -- Parse leaderboard entries: {"name":"...","bestSec":12.3}
+    local lb = {}
+    local lbBlock = body:match('"leaderboard"%s*:%s*(%b[])')
+    if lbBlock then
+        for name, sec in lbBlock:gmatch('"name"%s*:%s*"([^"]*)"%s*,%s*"bestSec"%s*:%s*([%d%.]+)') do
+            table.insert(lb, { name = name, bestSec = tonumber(sec) or 0 })
+        end
+    end
+    leaderboard = lb
+
+    -- Parse active pursuit timer for this player
+    local actBlock = body:match('"active"%s*:%s*(%b{})')
+    local found = false
+    if actBlock and myName and #myName > 0 then
+        local esc = myName:gsub('([%^%$%(%)%%%.%[%]%*%+%-%?])', '%%%1')
+        local pSec, pCh = actBlock:match('"' .. esc .. '"%s*:%s*{%s*"sec"%s*:%s*([%d%.]+)%s*,%s*"chasers"%s*:%s*(%d+)')
+        if pSec then
+            serverActiveSec = tonumber(pSec) or 0
+            serverChasers = tonumber(pCh) or 1
+            isServerPursuit = true
+            found = true
+        end
+    end
+    if not found then
+        isServerPursuit = false
+        serverActiveSec = 0
+        serverChasers = 0
+    end
+
+    -- Parse latest touch/tag event for flash alert
+    local ltBlock = body:match('"lastTouch"%s*:%s*(%b{})')
+    if ltBlock then
+        local ts = tonumber(ltBlock:match('"ts"%s*:%s*(%d+)') or '0') or 0
+        local plr = ltBlock:match('"player"%s*:%s*"([^"]*)"') or ''
+        local sec = tonumber(ltBlock:match('"sec"%s*:%s*([%d%.]+)') or '0') or 0
+        local by = ltBlock:match('"by"%s*:%s*"([^"]*)"') or ''
+        if lastSeenTouchTs == 0 then
+            lastSeenTouchTs = ts
+        elseif ts > lastSeenTouchTs then
+            lastSeenTouchTs = ts
+            if myName == '' or plr == myName then
+                caughtFlashTimer = 2.6
+                caughtLastSec = sec
+                caughtBy = by
+            end
+        end
+    end
+end
+
 function script.update(dt)
     simTime = simTime + dt
+    if caughtFlashTimer > 0 then caughtFlashTimer = math.max(0, caughtFlashTimer - dt) end
     local sim = ac.getSim()
     local player = ac.getCar(0)
     if not sim or not player then
         activeUnitDist = 9999
+        activeChasers = 0
         return
     end
 
     local bestDist = 170
     local relSpd = 0
+    local chasers = 0
     for i = 1, (sim.carsCount or 0) - 1 do
         if isLawCar(i) then
             local car = ac.getCar(i)
             if car and car.isActive and car.hazardLights then
+                chasers = chasers + 1
                 local dist = car.position:distance(player.position)
                 if dist < bestDist then
                     bestDist = dist
@@ -327,6 +402,25 @@ function script.update(dt)
     end
     activeUnitDist = bestDist
     activeRelSpeed = relSpd
+    activeChasers = chasers
+
+    -- Poll live pursuit timer & server leaderboard non-blockingly at ~3 Hz
+    pollTimer = pollTimer - dt
+    if pollTimer <= 0 and web and web.get then
+        pollTimer = 0.35
+        local myName = ac.getDriverName(0) or ''
+        pcall(function()
+            web.get(STATE_URL, function(err, resp)
+                if not err and resp and resp.body then
+                    pcall(parsePursuitJson, resp.body, myName)
+                end
+            end)
+        end)
+    end
+
+    if isServerPursuit then
+        serverActiveSec = serverActiveSec + dt
+    end
 
     -- Proximity-scaled looping siren audio
     if activeUnitDist < 165 then
@@ -406,70 +500,111 @@ function script.draw3D()
 end
 
 function script.drawUI()
-    if activeUnitDist >= 165 then return end
     local sim = ac.getSim()
     if not sim then return end
     local w = sim.windowWidth or 1920
     local h = sim.windowHeight or 1080
 
-    -- Soft, subtle proximity falloff so reflections never overwhelm night driving
-    local t = math.max(0, math.min(1, 1.0 - activeUnitDist / 165.0))
-    local strength = (t * t) * 0.13
-
-    -- Double-flash LED lightbar strobe cadence (red left, blue right)
-    local cycle = simTime % 0.88
-    local redPulse = 0.0
-    if cycle < 0.09 then
-        redPulse = 1.0 - (cycle / 0.09) * 0.2
-    elseif cycle >= 0.16 and cycle < 0.25 then
-        redPulse = 0.95 - ((cycle - 0.16) / 0.09) * 0.25
-    elseif cycle < 0.34 then
-        redPulse = 0.18
-    end
-
-    local bluePulse = 0.0
-    if cycle >= 0.44 and cycle < 0.53 then
-        bluePulse = 1.0 - ((cycle - 0.44) / 0.09) * 0.2
-    elseif cycle >= 0.60 and cycle < 0.69 then
-        bluePulse = 0.95 - ((cycle - 0.60) / 0.09) * 0.25
-    elseif cycle >= 0.69 and cycle < 0.78 then
-        bluePulse = 0.18
-    end
-
-    local rA = strength * redPulse
-    local bA = strength * bluePulse
-    local edgeW = w * 0.18
-    local topH = h * 0.12
-    local botH = h * 0.08
-
-    if ui.drawRectFilledMultiColor then
-        if rA > 0.004 then
-            local rSolid = rgbm(1.0, 0.08, 0.14, rA)
-            local rTop = rgbm(1.0, 0.08, 0.14, rA * 0.68)
-            local rBot = rgbm(1.0, 0.08, 0.14, rA * 0.35)
-            local rZero = rgbm(1.0, 0.08, 0.14, 0.0)
-            ui.drawRectFilledMultiColor(vec2(0, 0), vec2(edgeW, h), rSolid, rZero, rZero, rSolid)
-            ui.drawRectFilledMultiColor(vec2(0, 0), vec2(w * 0.62, topH), rTop, rZero, rZero, rZero)
-            ui.drawRectFilledMultiColor(vec2(0, h - botH), vec2(w * 0.48, h), rZero, rZero, rZero, rBot)
+    -- 1. Subtle screen-edge red/blue double-flash strobe reflections when chasing
+    if activeUnitDist < 165 then
+        local t = math.max(0, math.min(1, 1.0 - activeUnitDist / 165.0))
+        local strength = (t * t) * 0.13
+        local cycle = simTime % 0.88
+        local redPulse = 0.0
+        if cycle < 0.09 then
+            redPulse = 1.0 - (cycle / 0.09) * 0.2
+        elseif cycle >= 0.16 and cycle < 0.25 then
+            redPulse = 0.95 - ((cycle - 0.16) / 0.09) * 0.25
+        elseif cycle < 0.34 then
+            redPulse = 0.18
         end
-        if bA > 0.004 then
-            local bSolid = rgbm(0.08, 0.45, 1.0, bA)
-            local bTop = rgbm(0.08, 0.45, 1.0, bA * 0.68)
-            local bBot = rgbm(0.08, 0.45, 1.0, bA * 0.35)
-            local bZero = rgbm(0.08, 0.45, 1.0, 0.0)
-            ui.drawRectFilledMultiColor(vec2(w - edgeW, 0), vec2(w, h), bZero, bSolid, bSolid, bZero)
-            ui.drawRectFilledMultiColor(vec2(w * 0.38, 0), vec2(w, topH), bZero, bTop, bZero, bZero)
-            ui.drawRectFilledMultiColor(vec2(w * 0.52, h - botH), vec2(w, h), bZero, bZero, bBot, bZero)
+        local bluePulse = 0.0
+        if cycle >= 0.44 and cycle < 0.53 then
+            bluePulse = 1.0 - ((cycle - 0.44) / 0.09) * 0.2
+        elseif cycle >= 0.60 and cycle < 0.69 then
+            bluePulse = 0.95 - ((cycle - 0.60) / 0.09) * 0.25
+        elseif cycle >= 0.69 and cycle < 0.78 then
+            bluePulse = 0.18
         end
-    else
-        -- Fallback translucent edge tint for very old CSP builds
-        if rA > 0.01 then
-            ui.drawRectFilled(vec2(0, 0), vec2(w * 0.06, h), rgbm(1.0, 0.08, 0.14, rA * 0.75))
-        end
-        if bA > 0.01 then
-            ui.drawRectFilled(vec2(w * 0.94, 0), vec2(w, h), rgbm(0.08, 0.45, 1.0, bA * 0.75))
+
+        local rA = strength * redPulse
+        local bA = strength * bluePulse
+        local edgeW = w * 0.18
+        local topH = h * 0.12
+        local botH = h * 0.08
+
+        if ui.drawRectFilledMultiColor then
+            if rA > 0.004 then
+                local rSolid = rgbm(1.0, 0.08, 0.14, rA)
+                local rTop = rgbm(1.0, 0.08, 0.14, rA * 0.68)
+                local rBot = rgbm(1.0, 0.08, 0.14, rA * 0.35)
+                local rZero = rgbm(1.0, 0.08, 0.14, 0.0)
+                ui.drawRectFilledMultiColor(vec2(0, 0), vec2(edgeW, h), rSolid, rZero, rZero, rSolid)
+                ui.drawRectFilledMultiColor(vec2(0, 0), vec2(w * 0.62, topH), rTop, rZero, rZero, rZero)
+                ui.drawRectFilledMultiColor(vec2(0, h - botH), vec2(w * 0.48, h), rZero, rZero, rZero, rBot)
+            end
+            if bA > 0.004 then
+                local bSolid = rgbm(0.08, 0.45, 1.0, bA)
+                local bTop = rgbm(0.08, 0.45, 1.0, bA * 0.68)
+                local bBot = rgbm(0.08, 0.45, 1.0, bA * 0.35)
+                local bZero = rgbm(0.08, 0.45, 1.0, 0.0)
+                ui.drawRectFilledMultiColor(vec2(w - edgeW, 0), vec2(w, h), bZero, bSolid, bSolid, bZero)
+                ui.drawRectFilledMultiColor(vec2(w * 0.38, 0), vec2(w, topH), bZero, bTop, bZero, bZero)
+                ui.drawRectFilledMultiColor(vec2(w * 0.52, h - botH), vec2(w, h), bZero, bZero, bBot, bZero)
+            end
         end
     end
+
+    -- 2. Compact top-right live Pursuit Timer & Top Escapes Server Leaderboard (only when relevant)
+    local showPanel = isServerPursuit or activeChasers > 0 or caughtFlashTimer > 0 or #leaderboard > 0
+    if not showPanel then return end
+
+    local px = w - 234
+    local py = 22
+    local pw = 212
+    ui.pushDWriteFont('Segoe UI')
+
+    if caughtFlashTimer > 0 then
+        local a = math.min(1, caughtFlashTimer)
+        ui.drawRectFilled(vec2(px, py), vec2(px + pw, py + 44), rgbm(0.18, 0.04, 0.05, 0.85 * a), 8)
+        ui.drawRect(vec2(px, py), vec2(px + pw, py + 44), rgbm(0.95, 0.25, 0.28, 0.9 * a), 8, ui.CornerFlags.All, 1.2)
+        ui.setCursor(vec2(px + 12, py + 7))
+        ui.dwriteText('CONTACT! TIMER RESET', 11, rgbm(1.0, 0.42, 0.42, a))
+        ui.setCursor(vec2(px + 12, py + 23))
+        ui.dwriteText(string.format('%s  (%s)', fmtTime(caughtLastSec), caughtBy), 11, rgbm(0.92, 0.92, 0.95, 0.9 * a))
+        py = py + 52
+    elseif isServerPursuit then
+        local ch = serverChasers > 0 and serverChasers or activeChasers
+        local accent = (math.floor(simTime * 5) % 2 == 0) and rgbm(0.95, 0.25, 0.28, 0.75) or rgbm(0.22, 0.52, 1.0, 0.75)
+        ui.drawRectFilled(vec2(px, py), vec2(px + pw, py + 48), rgbm(0.05, 0.05, 0.07, 0.76), 8)
+        ui.drawRect(vec2(px, py), vec2(px + pw, py + 48), accent, 8, ui.CornerFlags.All, 1.0)
+        ui.setCursor(vec2(px + 12, py + 6))
+        ui.dwriteText(string.format('PURSUIT  •  %d units', ch), 10.5, rgbm(0.75, 0.78, 0.85, 0.95))
+        ui.setCursor(vec2(px + 12, py + 21))
+        ui.dwriteText(fmtTime(serverActiveSec), 19, rgbm(1, 1, 1, 0.96))
+        py = py + 56
+    end
+
+    if #leaderboard > 0 then
+        local rows = math.min(5, #leaderboard)
+        local lh = 26 + rows * 17
+        ui.drawRectFilled(vec2(px, py), vec2(px + pw, py + lh), rgbm(0.05, 0.05, 0.07, 0.68), 8)
+        ui.drawRect(vec2(px, py), vec2(px + pw, py + lh), rgbm(0.20, 0.22, 0.27, 0.75), 8, ui.CornerFlags.All, 1.0)
+        ui.setCursor(vec2(px + 12, py + 6))
+        ui.dwriteText('TOP ESCAPES', 10, rgbm(0.60, 0.64, 0.72, 0.95))
+        for r = 1, rows do
+            local entry = leaderboard[r]
+            local ry = py + 22 + (r - 1) * 17
+            ui.setCursor(vec2(px + 12, ry))
+            local shortName = entry.name
+            if #shortName > 14 then shortName = shortName:sub(1, 13) .. '.' end
+            ui.dwriteText(string.format('%d. %s', r, shortName), 11, rgbm(0.90, 0.92, 0.96, 0.92))
+            ui.setCursor(vec2(px + pw - 62, ry))
+            ui.dwriteText(fmtTime(entry.bestSec), 11, r == 1 and rgbm(0.98, 0.80, 0.25, 0.95) or rgbm(0.45, 0.72, 1.0, 0.92))
+        end
+    end
+
+    ui.popDWriteFont()
 end
 "#;
 
@@ -492,14 +627,14 @@ impl ScriptHttpServer {
         }
     }
 
-    pub fn start(&mut self, port: u16) -> Result<u16, String> {
+    pub fn start(&mut self, port: u16, server_dir: std::path::PathBuf) -> Result<u16, String> {
         if self.active_port == Some(port) && self.stop_flag.is_some() {
             return Ok(port);
         }
         self.stop();
 
         let listener = TcpListener::bind(("0.0.0.0", port))
-            .map_err(|e| format!("Failed to bind port {} for Overtake HUD script: {}", port, e))?;
+            .map_err(|e| format!("Failed to bind port {} for CSP script server: {}", port, e))?;
         let _ = listener.set_nonblocking(true);
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -508,6 +643,12 @@ impl ScriptHttpServer {
         thread::spawn(move || {
             let overtake_body = NO_HESI_OVERTAKE_LUA.as_bytes();
             let siren_wav = generate_police_siren_wav();
+            let state_path = server_dir
+                .join("plugins")
+                .join("StreetRacersPlugin")
+                .join("pursuit_state.json");
+            let empty_state = br#"{"active":{},"leaderboard":[],"lastTouch":null}"#;
+
             while !stop_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
@@ -536,9 +677,21 @@ impl ScriptHttpServer {
                             let _ = stream.write_all(header.as_bytes());
                             let _ = stream.write_all(&siren_wav);
                             let _ = stream.flush();
+                        } else if first_line.contains("/pursuit_state.json") {
+                            let body_vec = std::fs::read(&state_path).unwrap_or_else(|_| empty_state.to_vec());
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body_vec.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(&body_vec);
+                            let _ = stream.flush();
                         } else if first_line.contains("/police_lights.lua") {
                             let siren_url = format!("http://{}/siren.wav", host);
-                            let rendered = POLICE_LIGHTS_LUA.replace("__SIREN_URL__", &siren_url);
+                            let state_url = format!("http://{}/pursuit_state.json", host);
+                            let rendered = POLICE_LIGHTS_LUA
+                                .replace("__SIREN_URL__", &siren_url)
+                                .replace("__STATE_URL__", &state_url);
                             let body = rendered.as_bytes();
                             let header = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

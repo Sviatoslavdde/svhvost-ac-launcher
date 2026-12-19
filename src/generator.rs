@@ -436,7 +436,20 @@ pub fn generate_all_configs_with_cars(
     let mut seen_override_models: BTreeSet<String> = BTreeSet::new();
 
     if profile.traffic.enabled && profile.engine == ServerEngine::AssettoServer {
-        let target_slots = if profile.traffic.low_cpu_streaming_mode {
+        // Reserve room inside AC's 250-slot SessionId protocol limit so requested Police/Phantom counts fit cleanly!
+        let max_total_ai_budget = 250u32.saturating_sub(active_player_slots);
+        let police_want = if profile.traffic.police_enabled {
+            profile.traffic.police_count.clamp(1, 100)
+        } else {
+            0
+        };
+        let phantom_want = if profile.traffic.phantoms_enabled {
+            profile.traffic.phantom_count.clamp(1, 100)
+        } else {
+            0
+        };
+        let reserved_law_slots = (police_want + phantom_want).min(max_total_ai_budget);
+        let base_target_slots = if profile.traffic.low_cpu_streaming_mode {
             profile
                 .traffic
                 .max_active_ai_slots
@@ -445,6 +458,7 @@ pub fn generate_all_configs_with_cars(
         } else {
             profile.traffic.target_traffic_count.clamp(1, 250)
         };
+        let target_slots = base_target_slots.min(max_total_ai_budget.saturating_sub(reserved_law_slots));
 
         let mut allocated: u32 = 0;
         let use_exact_rare = profile.traffic.rare_heavy_vehicles
@@ -554,14 +568,18 @@ pub fn generate_all_configs_with_cars(
             }
         }
 
-        // 2b. Optional plugin-driven Police pursuit units (NFS intercept / cutoff / side-pin!)
+        // 2b. Optional plugin-driven Police pursuit units (up to 100, capped inside AC's 250-slot limit!)
         if profile.traffic.police_enabled {
             let police_pool: Vec<String> = if !profile.traffic.police_car_ids.is_empty() {
                 profile.traffic.police_car_ids.clone()
             } else {
                 vec![select_police_car_id(profile, installed_cars)]
             };
-            let police_units = profile.traffic.police_count.clamp(1, 6);
+            let police_units = profile
+                .traffic
+                .police_count
+                .clamp(1, 100)
+                .min(250u32.saturating_sub(car_idx));
             for i in 0..police_units {
                 let police_car_id = &police_pool[(i as usize) % police_pool.len()];
                 let police_skin_base = installed_cars
@@ -600,7 +618,11 @@ pub fn generate_all_configs_with_cars(
             } else {
                 select_phantom_car_ids(profile, installed_cars)
             };
-            let phantom_units = profile.traffic.phantom_count.clamp(1, 6);
+            let phantom_units = profile
+                .traffic
+                .phantom_count
+                .clamp(1, 100)
+                .min(250u32.saturating_sub(car_idx));
             for i in 0..phantom_units {
                 let p_car_id = &phantom_pool[(i as usize) % phantom_pool.len()];
                 let p_skin_base = installed_cars
@@ -1521,5 +1543,20 @@ mod tests {
         let req = collect_required_cars(&profile);
         assert!(req.contains(&"my_cop_charger".to_string()));
         assert!(req.contains(&"my_phantom_crown".to_string()));
+    }
+
+    #[test]
+    fn supports_up_to_100_police_units_within_ac_slot_limit() {
+        let mut profile = ServerProfile::default();
+        profile.max_clients = 8;
+        profile.traffic.police_enabled = true;
+        profile.traffic.police_count = 100;
+        profile.traffic.phantoms_enabled = true;
+        profile.traffic.phantom_count = 50;
+
+        let cfgs = generate_all_configs_with_cars(&profile, &[]);
+        assert_eq!(cfgs.police_session_ids.len(), 100);
+        assert_eq!(cfgs.phantom_session_ids.len(), 50);
+        assert!(cfgs.active_player_slots + cfgs.active_ai_slots <= 250);
     }
 }

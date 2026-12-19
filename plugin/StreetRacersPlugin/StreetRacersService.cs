@@ -250,10 +250,33 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
     private readonly List<EntryCar> _players = [];
     private readonly List<AiState> _trafficStates = [];
     private readonly List<int> _candidateNeighbors = [];
+    private readonly Dictionary<int, PlayerPursuitState> _pursuits = [];
+    private readonly Dictionary<string, double> _leaderboard = new(StringComparer.OrdinalIgnoreCase);
 
     private long _lastTickMs;
+    private long _lastStateWriteMs;
+    private bool _stateDirty = true;
+    private string _lastTouchPlayer = "";
+    private double _lastTouchSec;
+    private string _lastTouchBy = "";
+    private long _lastTouchTs;
     private bool _hookedServer;
     private bool _errorLogged;
+
+    private sealed class PlayerPursuitState
+    {
+        public string Name = "";
+        public bool Active;
+        public double ElapsedSec;
+        public double TouchDebounceSec;
+        public int Chasers;
+    }
+
+    private sealed class LeaderboardEntryDto
+    {
+        public string Name { get; set; } = "";
+        public double BestSec { get; set; }
+    }
 
     private static readonly Action<EntryCar, bool>? SetHasUpdateToSend = CreateHasUpdateSetter();
 
@@ -328,6 +351,109 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         return new StreetRacersSettings();
     }
 
+    private static string ResolvePluginDataPath(string fileName)
+    {
+        string dir = Path.Combine(Directory.GetCurrentDirectory(), "plugins", "StreetRacersPlugin");
+        if (!Directory.Exists(dir))
+        {
+            dir = Path.Combine(AppContext.BaseDirectory, "plugins", "StreetRacersPlugin");
+        }
+        Directory.CreateDirectory(dir);
+        return Path.Combine(dir, fileName);
+    }
+
+    private void LoadLeaderboard()
+    {
+        try
+        {
+            string path = ResolvePluginDataPath("pursuit_leaderboard.json");
+            if (!File.Exists(path)) return;
+            var entries = JsonSerializer.Deserialize<List<LeaderboardEntryDto>>(File.ReadAllText(path));
+            if (entries == null) return;
+            foreach (var e in entries)
+            {
+                if (!string.IsNullOrWhiteSpace(e.Name) && e.BestSec > 0)
+                {
+                    _leaderboard[e.Name] = e.BestSec;
+                }
+            }
+        }
+        catch { }
+    }
+
+    private void SaveLeaderboard()
+    {
+        try
+        {
+            string path = ResolvePluginDataPath("pursuit_leaderboard.json");
+            var top = _leaderboard
+                .OrderByDescending(kv => kv.Value)
+                .Take(10)
+                .Select(kv => new LeaderboardEntryDto { Name = kv.Key, BestSec = Math.Round(kv.Value, 1) })
+                .ToList();
+            string tmp = path + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(top));
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch { }
+    }
+
+    private void RecordBestTime(string playerName, double sec)
+    {
+        if (sec < 1.0 || string.IsNullOrWhiteSpace(playerName)) return;
+        if (!_leaderboard.TryGetValue(playerName, out double cur) || sec > cur)
+        {
+            _leaderboard[playerName] = sec;
+            _stateDirty = true;
+            SaveLeaderboard();
+        }
+    }
+
+    private void MaybeWritePursuitStateJson(long nowMs, bool anyActive)
+    {
+        if (!_stateDirty && (!anyActive || nowMs - _lastStateWriteMs < 250)) return;
+        if (nowMs - _lastStateWriteMs < 200 && !_stateDirty) return;
+        _lastStateWriteMs = nowMs;
+        _stateDirty = false;
+        try
+        {
+            string path = ResolvePluginDataPath("pursuit_state.json");
+            var activeDict = new Dictionary<string, object>();
+            foreach (var ps in _pursuits.Values)
+            {
+                if (ps.Active && !string.IsNullOrWhiteSpace(ps.Name))
+                {
+                    activeDict[ps.Name] = new { sec = Math.Round(ps.ElapsedSec, 1), chasers = ps.Chasers };
+                }
+            }
+            var top = _leaderboard
+                .OrderByDescending(kv => kv.Value)
+                .Take(6)
+                .Select(kv => new { name = kv.Key, bestSec = Math.Round(kv.Value, 1) })
+                .ToList();
+            var payload = new
+            {
+                active = activeDict,
+                leaderboard = top,
+                lastTouch = _lastTouchTs > 0
+                    ? new { player = _lastTouchPlayer, sec = Math.Round(_lastTouchSec, 1), by = _lastTouchBy, ts = _lastTouchTs }
+                    : null
+            };
+            string tmp = path + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(payload));
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch { }
+    }
+
+    private static string FormatTimer(double sec)
+    {
+        int totalTenths = (int)Math.Max(0, Math.Round(sec * 10));
+        int tenths = totalTenths % 10;
+        int whole = totalTenths / 10;
+        return $"{whole / 60:00}:{whole % 60:00}.{tenths}";
+    }
+
     protected override Task ExecuteAsync(CancellationToken stoppingToken)
     {
         if (!_settings.Enabled && !_settings.PoliceEnabled && !_settings.PhantomEnabled)
@@ -341,7 +467,9 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
             return Task.CompletedTask;
         }
 
+        LoadLeaderboard();
         InitUnits();
+        MaybeWritePursuitStateJson(0, false);
         if (_racers.Count == 0)
         {
             Log.Information("[StreetRacersPlugin] No reserved racer/police/phantom slots found");
@@ -424,11 +552,11 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                     TargetLane = new LaneCursor(_spline!),
                     PatrolCruiseMs = 23.5f + (phantomIdx % 3) * 2.2f,
                     PaceBiasMs = 2.0f + (phantomIdx % 2) * 1.4f,
-                    Aggression = 1.15f,
-                    Tactic = (phantomIdx % 2 == 0) ? PoliceTactic.CutOff : PoliceTactic.Intercept,
-                    TacticTimerSec = 3.5f + phantomIdx * 1.2f,
+                    Aggression = 1.28f,
+                    Tactic = (phantomIdx % 2 == 0) ? PoliceTactic.CutOff : PoliceTactic.SidePin,
+                    TacticTimerSec = 2.8f + phantomIdx * 0.7f,
                     Color = PhantomColors[phantomIdx % PhantomColors.Length],
-                    WeaveCooldownSec = 2.0f + phantomIdx * 0.6f,
+                    WeaveCooldownSec = 1.2f + (phantomIdx % 5) * 0.35f,
                 });
                 phantomIdx++;
             }
@@ -444,16 +572,16 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                     TargetLane = new LaneCursor(_spline!),
                     PatrolCruiseMs = 24.5f + (policeIdx % 3) * 1.8f,
                     PaceBiasMs = 2.5f + policeIdx * 1.0f,
-                    Aggression = 1.18f,
+                    Aggression = 1.32f,
                     Tactic = (policeIdx % 3) switch
                     {
                         1 => PoliceTactic.SidePin,
                         2 => PoliceTactic.CutOff,
-                        _ => PoliceTactic.Intercept,
+                        _ => PoliceTactic.CutOff,
                     },
-                    TacticTimerSec = 3.0f + policeIdx * 1.4f,
+                    TacticTimerSec = 2.6f + (policeIdx % 4) * 0.6f,
                     Color = policeIdx % 2 == 0 ? Color.FromArgb(18, 26, 44) : Color.FromArgb(242, 245, 250),
-                    WeaveCooldownSec = 1.8f + policeIdx * 0.5f,
+                    WeaveCooldownSec = 1.0f + (policeIdx % 5) * 0.3f,
                 });
                 policeIdx++;
             }
@@ -584,6 +712,11 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
 
             float leaderLongDist = 0f;
             bool hasLeader = false;
+            foreach (var ps in _pursuits.Values)
+            {
+                ps.Chasers = 0;
+                if (ps.TouchDebounceSec > 0f) ps.TouchDebounceSec -= dt;
+            }
 
             for (int i = 0; i < _racers.Count; i++)
             {
@@ -592,6 +725,17 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
 
                 // Evaluate law enforcement radar trigger (>100 km/h) across ALL connected players!
                 var anchor = ResolveAnchorForUnit(r, primaryPlayer, dt);
+                if (r.IsLawEnforcement && r.Pursuing && r.TargetPlayerSessionId == anchor.SessionId)
+                {
+                    var ps = GetOrCreatePursuit(anchor);
+                    ps.Chasers++;
+                    if (!ps.Active)
+                    {
+                        ps.Active = true;
+                        ps.ElapsedSec = 0;
+                        _stateDirty = true;
+                    }
+                }
                 var (unitAnchorPt, unitDistSq) = anchor == primaryPlayer
                     ? (anchorPt, anchorDistSq)
                     : _spline.WorldToSpline(anchor.Status.Position);
@@ -605,16 +749,16 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                 float longDist = Vector3.Dot(rel, anchorFwd);
                 float totalDistSq = rel.LengthSquared();
 
-                // Patrolling cops/phantoms spawn ahead OR behind on traffic lanes so you pass them naturally!
-                float maxBehind = r.IsLawEnforcement ? (r.Pursuing ? 255f : 220f) : _settings.MaxBehindMeters;
-                float maxAhead = r.IsLawEnforcement ? (r.Pursuing ? 250f : 360f) : _settings.MaxAheadMeters;
+                // Patrolling cops/phantoms spread across highway so even 50-100 units stay evenly distributed!
+                float maxBehind = r.IsLawEnforcement ? (r.Pursuing ? 265f : 220f) : _settings.MaxBehindMeters;
+                float maxAhead = r.IsLawEnforcement ? (r.Pursuing ? 260f : 900f) : _settings.MaxAheadMeters;
 
                 bool needRespawn = !r.Spawned
                     || !r.PrimaryLane.Valid
                     || (r.RespawnCooldownSec <= 0f && (
                         longDist < -maxBehind
                         || longDist > maxAhead
-                        || totalDistSq > 420f * 420f));
+                        || totalDistSq > (r.IsLawEnforcement && !r.Pursuing ? 950f * 950f : 420f * 420f)));
 
                 if (needRespawn)
                 {
@@ -631,8 +775,48 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                     hasLeader = true;
                 }
 
+                // Lightweight fast-path for far-away patrolling units (keeps 100-unit servers buttery smooth!)
+                if (r.IsLawEnforcement && !r.Pursuing && totalDistSq > 260f * 260f)
+                {
+                    StepFarPatrolFast(r, dt, nowMs);
+                    continue;
+                }
+
                 StepUnit(r, anchor, longDist, leaderLongDist, Math.Max(0f, playerSpeedMs), dt, nowMs);
+
+                // Physical touch check: ANY pursuing Police/Phantom touching the player resets their survival timer!
+                if (r.IsLawEnforcement && r.Pursuing && r.Spawned && r.TargetPlayerSessionId == anchor.SessionId)
+                {
+                    CheckCopTouchPlayer(r, anchor, nowMs);
+                }
             }
+
+            // Advance pursuit survival timers & save personal bests when pursuit ends
+            bool anyPursuitActive = false;
+            foreach (var ps in _pursuits.Values)
+            {
+                if (ps.Chasers > 0 && ps.Active)
+                {
+                    ps.ElapsedSec += dt;
+                    anyPursuitActive = true;
+                    if (!_leaderboard.TryGetValue(ps.Name, out double best) || ps.ElapsedSec > best)
+                    {
+                        _leaderboard[ps.Name] = ps.ElapsedSec;
+                    }
+                }
+                else if (ps.Active)
+                {
+                    if (ps.ElapsedSec >= 2.0)
+                    {
+                        RecordBestTime(ps.Name, ps.ElapsedSec);
+                    }
+                    ps.Active = false;
+                    ps.ElapsedSec = 0;
+                    _stateDirty = true;
+                }
+            }
+
+            MaybeWritePursuitStateJson(nowMs, anyPursuitActive);
         }
         catch (Exception ex)
         {
@@ -641,6 +825,63 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                 _errorLogged = true;
                 Log.Warning(ex, "[StreetRacersPlugin] Error during update tick");
             }
+        }
+    }
+
+    private PlayerPursuitState GetOrCreatePursuit(EntryCar player)
+    {
+        if (!_pursuits.TryGetValue(player.SessionId, out var ps))
+        {
+            ps = new PlayerPursuitState();
+            _pursuits[player.SessionId] = ps;
+        }
+        string name = player.Client?.Name ?? "";
+        ps.Name = string.IsNullOrWhiteSpace(name) ? $"Driver {player.SessionId}" : name.Trim();
+        return ps;
+    }
+
+    private void StepFarPatrolFast(RacerRuntimeState r, float dt, long nowMs)
+    {
+        if (!r.PrimaryLane.Advance(r.PatrolCruiseMs * dt))
+        {
+            r.Spawned = false;
+            return;
+        }
+        var e = r.PrimaryLane.Evaluate();
+        r.SmoothPos = e.Position;
+        r.SmoothHeading = SafeNormalize(e.Tangent);
+        r.SmoothCamber = e.Camber;
+        r.CurrentSpeedMs = r.PatrolCruiseMs;
+        WriteCarStatus(r, e.Position, r.SmoothHeading, r.PatrolCruiseMs, e.Camber, false, 110, 500f, nowMs);
+    }
+
+    private void CheckCopTouchPlayer(RacerRuntimeState r, EntryCar player, long nowMs)
+    {
+        var ps = GetOrCreatePursuit(player);
+        if (!ps.Active || ps.TouchDebounceSec > 0 || ps.ElapsedSec < 1.5) return;
+
+        var rel = r.SmoothPos - player.Status.Position;
+        if (MathF.Abs(rel.Y) > 2.3f) return;
+
+        var fwd = SafeNormalizeXZ(player.Status.Velocity.LengthSquared() > 1f ? player.Status.Velocity : r.SmoothHeading);
+        var right = new Vector3(-fwd.Z, 0f, fwd.X);
+        float along = MathF.Abs(Vector3.Dot(rel, fwd));
+        float lat = MathF.Abs(Vector3.Dot(rel, right));
+
+        // Real car-to-car bumper or side-swipe contact!
+        if (along < 4.75f && lat < 2.15f)
+        {
+            double survived = ps.ElapsedSec;
+            RecordBestTime(ps.Name, survived);
+            double best = _leaderboard.TryGetValue(ps.Name, out double b) ? b : survived;
+            _lastTouchPlayer = ps.Name;
+            _lastTouchSec = survived;
+            _lastTouchBy = r.DisplayName;
+            _lastTouchTs = nowMs;
+            ps.ElapsedSec = 0.0;
+            ps.TouchDebounceSec = 2.0;
+            _stateDirty = true;
+            BroadcastPoliceAlert($"[POLICE] TAG! {ps.Name} hit by {r.DisplayName} — {FormatTimer(survived)} (Best: {FormatTimer(best)})!");
         }
     }
 
@@ -787,10 +1028,10 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         int basePt;
         if (r.IsLawEnforcement && !r.Pursuing)
         {
-            // Patrol units & unmarked Phantoms spawn AHEAD in traffic so you naturally blast past them at >100 km/h!
+            // Spread up to 100 patrol units evenly along the highway ahead of the player!
             float aheadDist = r.Role == UnitRole.Phantom
-                ? (175f + r.CrewIndex * 85f)
-                : (135f + r.CrewIndex * 110f);
+                ? (155f + (r.CrewIndex % 16) * 48f)
+                : (130f + (r.CrewIndex % 16) * 46f);
             basePt = WalkForwardSameDirection(playerPointId, aheadDist);
         }
         else
@@ -904,16 +1145,16 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         }
         else if (r.IsLawEnforcement && r.Pursuing)
         {
-            // NFS Most Wanted / Hot Pursuit tactics: rotate Intercept (tail), CutOff (brake-check ahead), and SidePin (flank)!
+            // Hyper-aggressive NFS tactics (CutOff brake-checks, SidePin boxes, relentless Intercept!)
             r.TacticTimerSec -= dt;
             if (r.TacticTimerSec <= 0f)
             {
                 float roll = Random.Shared.NextSingle();
-                r.Tactic = roll < 0.42f
+                r.Tactic = roll < 0.50f
                     ? PoliceTactic.CutOff
-                    : (roll < 0.74f ? PoliceTactic.Intercept : PoliceTactic.SidePin);
-                r.TacticTimerSec = 4.2f + Random.Shared.NextSingle() * 3.4f;
-                r.WeaveCooldownSec = 0.25f;
+                    : (roll < 0.78f ? PoliceTactic.SidePin : PoliceTactic.Intercept);
+                r.TacticTimerSec = 2.8f + Random.Shared.NextSingle() * 2.0f;
+                r.WeaveCooldownSec = 0.15f;
             }
 
             if (r.Tactic == PoliceTactic.CutOff)
@@ -1098,16 +1339,16 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
                     r.ChangingLane = true;
                     r.LaneBlend = 0f;
                     r.LaneChangeDurationSec = urgentBlock
-                        ? 1.02f
+                        ? 0.90f
                         : (r.IsLawEnforcement && r.Pursuing
-                            ? (0.90f + Random.Shared.NextSingle() * 0.22f)
+                            ? (0.72f + Random.Shared.NextSingle() * 0.22f)
                             : (1.35f + Random.Shared.NextSingle() * 0.35f));
                     r.IndicatorFlag = goingRight ? CarStatusFlags.IndicateRight : CarStatusFlags.IndicateLeft;
                     r.IndicatorTimerSec = r.LaneChangeDurationSec;
                     r.WeaveCooldownSec = urgentBlock
-                        ? 0.85f
+                        ? 0.55f
                         : (r.IsLawEnforcement && r.Pursuing
-                            ? (1.05f + Random.Shared.NextSingle() * 0.80f)
+                            ? (0.60f + Random.Shared.NextSingle() * 0.55f)
                             : (1.95f + Random.Shared.NextSingle() * 1.40f));
                 }
                 else if (r.WeaveCooldownSec <= 0f)
@@ -1158,7 +1399,7 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         else if (desiredSpeedMs > r.CurrentSpeedMs + 0.4f)
         {
             float speedRatio = Math.Clamp(r.CurrentSpeedMs / MathF.Max(45f, maxMs), 0f, 1f);
-            float baseAccel = (r.IsLawEnforcement && r.Pursuing) ? 10.8f : (r.IsLawEnforcement ? 4.8f : 8.4f);
+            float baseAccel = (r.IsLawEnforcement && r.Pursuing) ? 13.8f : (r.IsLawEnforcement ? 4.8f : 8.4f);
             float accelRate = (baseAccel - 3.6f * speedRatio) * r.Aggression;
             r.CurrentSpeedMs = Math.Min(desiredSpeedMs, r.CurrentSpeedMs + accelRate * dt);
             gas = 255;
@@ -1491,7 +1732,7 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
             float along = Vector3.Dot(rel, fwd);
             if (along < -0.5f) continue;
             if (MathF.Abs(Vector3.Dot(rel, right)) >= 2.45f) continue;
-            float buf = (self.IsLawEnforcement && self.Pursuing && p == anchor) ? 4.8f : 5.8f;
+            float buf = (self.IsLawEnforcement && self.Pursuing && p == anchor) ? 2.6f : 5.8f;
             float gap = along - buf;
             if (gap < bestGap)
             {
@@ -1543,7 +1784,7 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
             var p = _players[i];
             var rel = p.Status.Position - candidatePos;
             if (MathF.Abs(rel.Y) > 3.5f) continue;
-            float lon = (p == anchor && self.IsLawEnforcement && self.Pursuing) ? 5.2f : (p == anchor && self.IsLawEnforcement ? 10.5f : 10.0f);
+            float lon = (p == anchor && self.IsLawEnforcement && self.Pursuing) ? 3.2f : (p == anchor && self.IsLawEnforcement ? 10.5f : 10.0f);
             if (MathF.Abs(Vector3.Dot(rel, fwd)) < lon && MathF.Abs(Vector3.Dot(rel, right)) < 2.45f)
                 return false;
         }

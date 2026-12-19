@@ -1080,130 +1080,135 @@ impl AcLauncherApp {
     }
 
     // -----------------------------------------------------------------------
-    // Sidebar (Antigravity obsidian style with crisp vector icons)
+    // Sidebar (compact 60px Antigravity icon rail with vector icons & tooltips)
     // -----------------------------------------------------------------------
     fn draw_sidebar(&mut self, ctx: &egui::Context) {
         let running = self.runner.is_running();
         let load = estimate_load(&self.profile);
+        let avail_ver = self.update_state.lock().ok().and_then(|u| {
+            if u.phase == UpdatePhase::Available {
+                u.latest.as_ref().map(|i| i.version.clone())
+            } else {
+                None
+            }
+        });
+        let has_update = avail_ver.is_some();
 
         egui::SidePanel::left("sidebar")
-            .exact_width(216.0)
+            .exact_width(60.0)
             .resizable(false)
             .frame(
                 egui::Frame::NONE
                     .fill(BG_SIDEBAR)
-                    .inner_margin(egui::Margin::symmetric(14, 18))
+                    .inner_margin(egui::Margin::symmetric(10, 14))
                     .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.vertical_centered(|ui| {
                     if let Some(tex) = &self.logo_texture {
-                        ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(28.0, 28.0)));
-                    }
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(
-                            egui::RichText::new("AC Server")
-                                .size(16.5)
-                                .strong()
-                                .color(TEXT_PRIMARY),
+                        let logo_resp = ui.add(
+                            egui::Image::new(tex)
+                                .fit_to_exact_size(egui::vec2(28.0, 28.0))
+                                .sense(egui::Sense::hover()),
                         );
-                        ui.horizontal(|ui| {
-                            let col = if running { GREEN } else { TEXT_MUTED };
-                            paint_dot(ui, 3.5, col);
-                            let txt = if running {
-                                format!("Online {}", self.runner.uptime_str())
-                            } else {
-                                "Offline".to_string()
-                            };
-                            ui.label(
-                                egui::RichText::new(txt)
-                                    .size(11.0)
-                                    .color(if running { GREEN } else { TEXT_SECONDARY }),
-                            );
-                        });
-                    });
+                        logo_resp.on_hover_text(format!("AC Server Launcher v{}", CURRENT_VERSION));
+                    }
+                    ui.add_space(5.0);
+                    let status_col = if running { GREEN } else { TEXT_MUTED };
+                    let dot_resp = {
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(12.0, 10.0), egui::Sense::hover());
+                        ui.painter().circle_filled(r.center(), 3.5, status_col);
+                        resp
+                    };
+                    let status_tip = if running {
+                        format!("Online  {}", self.runner.uptime_str())
+                    } else {
+                        "Offline".to_string()
+                    };
+                    dot_resp.on_hover_text(status_tip);
+
+                    ui.add_space(14.0);
+                    subtle_divider(ui);
+                    ui.add_space(14.0);
+
+                    let nav = [
+                        (ActiveTab::Launch, "Launch"),
+                        (ActiveTab::CarsAndMods, "Cars & Mods"),
+                        (ActiveTab::MapsAndTraffic, "Maps & Traffic"),
+                        (ActiveTab::FriendsAndLogs, "Friends & Logs"),
+                        (ActiveTab::Settings, "Settings"),
+                    ];
+
+                    for (tab, label) in nav {
+                        let badge = tab == ActiveTab::Settings && has_update;
+                        if sidebar_icon_item(ui, tab, label, self.active_tab == tab, badge)
+                            .clicked()
+                        {
+                            self.active_tab = tab;
+                        }
+                        ui.add_space(6.0);
+                    }
                 });
 
-                ui.add_space(22.0);
-
-                let nav = [
-                    (ActiveTab::Launch, "Launch"),
-                    (ActiveTab::CarsAndMods, "Cars & Mods"),
-                    (ActiveTab::MapsAndTraffic, "Maps & Traffic"),
-                    (ActiveTab::FriendsAndLogs, "Friends & Logs"),
-                    (ActiveTab::Settings, "Settings"),
-                ];
-
-                for (tab, label) in nav {
-                    if sidebar_nav_item(ui, label, self.active_tab == tab).clicked() {
-                        self.active_tab = tab;
-                    }
-                    ui.add_space(2.0);
-                }
-
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    let avail_ver = self.update_state.lock().ok().and_then(|u| {
-                        if u.phase == UpdatePhase::Available {
-                            u.latest.as_ref().map(|i| i.version.clone())
-                        } else {
-                            None
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "v{}  |  ~{:.0}% CPU  |  ~{} MB",
-                                CURRENT_VERSION, load.cpu_pct, load.ram_mb
-                            ))
-                            .size(11.0)
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                    let ver_resp = ui.label(
+                        egui::RichText::new(format!("v{}", CURRENT_VERSION))
+                            .size(9.5)
                             .color(if load.is_safe { TEXT_MUTED } else { AMBER }),
-                        );
-                    });
+                    );
+                    ver_resp.on_hover_text(format!(
+                        "Estimated load: ~{:.0}% CPU | ~{} MB RAM",
+                        load.cpu_pct, load.ram_mb
+                    ));
+                    ui.add_space(8.0);
+
                     if let Some(ver) = avail_ver {
-                        ui.add_space(4.0);
-                        if ui
-                            .add(primary_button(
-                                &format!("Update v{} available", ver),
-                                ACCENT,
-                                egui::vec2(ui.available_width(), 28.0),
-                            ))
-                            .clicked()
+                        if sidebar_action_icon(
+                            ui,
+                            SidebarActionIcon::Update,
+                            ACCENT,
+                            &format!("Update v{} available", ver),
+                            egui::vec2(38.0, 28.0),
+                        )
+                        .clicked()
                         {
                             self.active_tab = ActiveTab::Settings;
                         }
+                        ui.add_space(6.0);
                     }
-                    ui.add_space(10.0);
 
                     if running {
-                        if ui
-                            .add(primary_button(
-                                "Stop Server",
-                                RED_BTN,
-                                egui::vec2(ui.available_width(), 34.0),
-                            ))
-                            .clicked()
+                        if sidebar_action_icon(
+                            ui,
+                            SidebarActionIcon::Stop,
+                            RED_BTN,
+                            "Stop Server",
+                            egui::vec2(38.0, 34.0),
+                        )
+                        .clicked()
                         {
                             self.stop_server();
                         }
                         ui.add_space(6.0);
-                        if ui
-                            .add(primary_button(
-                                "Join Game",
-                                ACCENT,
-                                egui::vec2(ui.available_width(), 34.0),
-                            ))
-                            .clicked()
+                        if sidebar_action_icon(
+                            ui,
+                            SidebarActionIcon::Join,
+                            ACCENT,
+                            "Join Game",
+                            egui::vec2(38.0, 34.0),
+                        )
+                        .clicked()
                         {
                             self.launch_content_manager_join("127.0.0.1");
                         }
-                    } else if ui
-                        .add(primary_button(
-                            "Start Server",
-                            ACCENT,
-                            egui::vec2(ui.available_width(), 36.0),
-                        ))
-                        .clicked()
+                    } else if sidebar_action_icon(
+                        ui,
+                        SidebarActionIcon::Play,
+                        ACCENT,
+                        "Start Server",
+                        egui::vec2(38.0, 36.0),
+                    )
+                    .clicked()
                     {
                         self.start_server();
                     }
@@ -3232,7 +3237,7 @@ fn paint_dot(ui: &mut egui::Ui, radius: f32, color: egui::Color32) {
 fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
     ui.label(
         egui::RichText::new(title)
-            .size(20.0)
+            .size(22.0)
             .strong()
             .color(TEXT_PRIMARY),
     );
@@ -3242,7 +3247,9 @@ fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
             .size(12.5)
             .color(TEXT_SECONDARY),
     );
-    ui.add_space(16.0);
+    ui.add_space(10.0);
+    subtle_divider(ui);
+    ui.add_space(14.0);
 }
 
 fn card_frame(ui: &mut egui::Ui, title: Option<&str>, add_contents: impl FnOnce(&mut egui::Ui)) {
@@ -3328,10 +3335,25 @@ fn status_pill(ui: &mut egui::Ui, text: &str, fg: egui::Color32, bg: egui::Color
         });
 }
 
-fn sidebar_nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
-    let desired = egui::vec2(ui.available_width(), 34.0);
+#[derive(Debug, Clone, Copy)]
+enum SidebarActionIcon {
+    Play,
+    Stop,
+    Join,
+    Update,
+}
+
+fn sidebar_icon_item(
+    ui: &mut egui::Ui,
+    tab: ActiveTab,
+    tooltip: &str,
+    selected: bool,
+    show_badge: bool,
+) -> egui::Response {
+    let desired = egui::vec2(40.0, 36.0);
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
     if ui.is_rect_visible(rect) {
+        let p = ui.painter();
         let fill = if selected {
             ACCENT_SOFT
         } else if response.hovered() {
@@ -3339,30 +3361,164 @@ fn sidebar_nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Res
         } else {
             egui::Color32::TRANSPARENT
         };
-        ui.painter().rect_filled(rect, 8.0, fill);
+        p.rect_filled(rect, 9.0, fill);
         if selected {
             let bar = egui::Rect::from_min_size(
-                egui::pos2(rect.left(), rect.top() + 8.0),
+                egui::pos2(rect.left() - 6.0, rect.top() + 8.0),
                 egui::vec2(3.0, rect.height() - 16.0),
             );
-            ui.painter().rect_filled(bar, 2.0, ACCENT);
+            p.rect_filled(bar, 2.0, ACCENT);
         }
-        let text_col = if selected {
-            TEXT_PRIMARY
-        } else if response.hovered() {
+        let col = if selected || response.hovered() {
             TEXT_PRIMARY
         } else {
             TEXT_SECONDARY
         };
-        ui.painter().text(
-            egui::pos2(rect.left() + 14.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            label,
-            egui::FontId::proportional(13.5),
-            text_col,
-        );
+        draw_tab_vector_icon(p, tab, rect.center(), col);
+        if show_badge {
+            p.circle_filled(egui::pos2(rect.right() - 5.0, rect.top() + 6.0), 3.5, ACCENT);
+        }
     }
-    response
+    response.on_hover_text(tooltip)
+}
+
+fn draw_tab_vector_icon(p: &egui::Painter, tab: ActiveTab, c: egui::Pos2, col: egui::Color32) {
+    let stroke = egui::Stroke::new(1.65_f32, col);
+    match tab {
+        ActiveTab::Launch => {
+            // Crisp play / launch chevron triangle
+            let pts = vec![
+                egui::pos2(c.x - 5.0, c.y - 6.5),
+                egui::pos2(c.x + 6.5, c.y),
+                egui::pos2(c.x - 5.0, c.y + 6.5),
+            ];
+            p.add(egui::Shape::convex_polygon(pts, col, egui::Stroke::NONE));
+        }
+        ActiveTab::CarsAndMods => {
+            // Minimal side-profile car silhouette
+            let roof = vec![
+                egui::pos2(c.x - 5.5, c.y - 0.5),
+                egui::pos2(c.x - 3.0, c.y - 4.8),
+                egui::pos2(c.x + 3.2, c.y - 4.8),
+                egui::pos2(c.x + 6.0, c.y - 0.5),
+            ];
+            p.add(egui::Shape::line(roof, stroke));
+            let body = egui::Rect::from_center_size(
+                egui::pos2(c.x, c.y + 1.5),
+                egui::vec2(16.0, 4.8),
+            );
+            p.rect_stroke(body, 1.5, stroke, egui::StrokeKind::Middle);
+            p.circle_filled(egui::pos2(c.x - 4.5, c.y + 5.2), 2.0, col);
+            p.circle_filled(egui::pos2(c.x + 4.5, c.y + 5.2), 2.0, col);
+        }
+        ActiveTab::MapsAndTraffic => {
+            // Highway lanes icon (two outer road lines + dashed centerline)
+            p.line_segment(
+                [egui::pos2(c.x - 7.5, c.y + 6.5), egui::pos2(c.x - 3.0, c.y - 6.5)],
+                stroke,
+            );
+            p.line_segment(
+                [egui::pos2(c.x + 7.5, c.y + 6.5), egui::pos2(c.x + 3.0, c.y - 6.5)],
+                stroke,
+            );
+            p.line_segment(
+                [egui::pos2(c.x, c.y + 6.2), egui::pos2(c.x, c.y + 2.2)],
+                stroke,
+            );
+            p.line_segment(
+                [egui::pos2(c.x, c.y - 1.5), egui::pos2(c.x, c.y - 5.8)],
+                stroke,
+            );
+        }
+        ActiveTab::FriendsAndLogs => {
+            // Two minimalist user silhouettes
+            p.circle_stroke(egui::pos2(c.x - 2.6, c.y - 3.4), 3.0, stroke);
+            let arc1 = egui::Rect::from_center_size(
+                egui::pos2(c.x - 2.6, c.y + 5.6),
+                egui::vec2(9.0, 6.2),
+            );
+            p.line_segment(
+                [egui::pos2(arc1.left(), arc1.center().y), egui::pos2(arc1.left() + 1.5, arc1.top())],
+                stroke,
+            );
+            p.line_segment(
+                [egui::pos2(arc1.left() + 1.5, arc1.top()), egui::pos2(arc1.right() - 1.5, arc1.top())],
+                stroke,
+            );
+            p.line_segment(
+                [egui::pos2(arc1.right() - 1.5, arc1.top()), egui::pos2(arc1.right(), arc1.center().y)],
+                stroke,
+            );
+            p.circle_stroke(egui::pos2(c.x + 4.8, c.y - 2.6), 2.1, egui::Stroke::new(1.4, col));
+            p.line_segment(
+                [egui::pos2(c.x + 3.4, c.y + 2.2), egui::pos2(c.x + 7.5, c.y + 4.8)],
+                egui::Stroke::new(1.4, col),
+            );
+        }
+        ActiveTab::Settings => {
+            // Minimalist gear icon (8 teeth + ring)
+            for i in 0..8 {
+                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let dir = egui::vec2(a.cos(), a.sin());
+                p.line_segment([c + dir * 5.0, c + dir * 7.8], egui::Stroke::new(2.2, col));
+            }
+            p.circle_stroke(c, 5.2, egui::Stroke::new(1.8, col));
+            p.circle_filled(c, 1.9, col);
+        }
+    }
+}
+
+fn sidebar_action_icon(
+    ui: &mut egui::Ui,
+    icon: SidebarActionIcon,
+    bg: egui::Color32,
+    tooltip: &str,
+    size: egui::Vec2,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let fill = if response.hovered() {
+            egui::Color32::from_rgb(
+                bg.r().saturating_add(18),
+                bg.g().saturating_add(18),
+                bg.b().saturating_add(18),
+            )
+        } else {
+            bg
+        };
+        p.rect_filled(rect, 9.0, fill);
+        let c = rect.center();
+        let fg = egui::Color32::WHITE;
+        match icon {
+            SidebarActionIcon::Play => {
+                let pts = vec![
+                    egui::pos2(c.x - 4.0, c.y - 5.5),
+                    egui::pos2(c.x + 5.5, c.y),
+                    egui::pos2(c.x - 4.0, c.y + 5.5),
+                ];
+                p.add(egui::Shape::convex_polygon(pts, fg, egui::Stroke::NONE));
+            }
+            SidebarActionIcon::Stop => {
+                let sq = egui::Rect::from_center_size(c, egui::vec2(10.5, 10.5));
+                p.rect_filled(sq, 2.0, fg);
+            }
+            SidebarActionIcon::Join => {
+                let st = egui::Stroke::new(1.7_f32, fg);
+                p.line_segment([egui::pos2(c.x - 6.0, c.y), egui::pos2(c.x + 3.0, c.y)], st);
+                p.line_segment([egui::pos2(c.x - 0.5, c.y - 4.0), egui::pos2(c.x + 3.5, c.y)], st);
+                p.line_segment([egui::pos2(c.x - 0.5, c.y + 4.0), egui::pos2(c.x + 3.5, c.y)], st);
+                p.line_segment([egui::pos2(c.x + 6.5, c.y - 5.0), egui::pos2(c.x + 6.5, c.y + 5.0)], st);
+            }
+            SidebarActionIcon::Update => {
+                let st = egui::Stroke::new(1.8_f32, fg);
+                p.line_segment([egui::pos2(c.x, c.y + 5.0), egui::pos2(c.x, c.y - 4.5)], st);
+                p.line_segment([egui::pos2(c.x - 4.2, c.y - 0.5), egui::pos2(c.x, c.y - 4.8)], st);
+                p.line_segment([egui::pos2(c.x + 4.2, c.y - 0.5), egui::pos2(c.x, c.y - 4.8)], st);
+            }
+        }
+    }
+    response.on_hover_text(tooltip)
 }
 
 fn primary_button(text: &str, fill: egui::Color32, min_size: egui::Vec2) -> egui::Button<'_> {

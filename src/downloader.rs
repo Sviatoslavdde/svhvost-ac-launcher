@@ -109,7 +109,7 @@ pub fn new_download_state() -> SharedDownloadState {
 
 fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
-        .user_agent("AC-Server-Launcher-Rust/0.4")
+        .user_agent("AC-Server-Launcher-Rust/0.5")
         .build()
         .into()
 }

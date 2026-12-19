@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target/
+**/target/
+
+# .NET build artifacts
+**/bin/
+**/obj/
+
+# Local runtime/user data
+/dist/ac_launcher_data/
+/dist/*.exe
+/ac_launcher_data/
+*.log
+*.tmp
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+*.user
+*.suo
+.vs/
+.vscode/

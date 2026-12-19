@@ -192,48 +192,48 @@ end
 
 /// Lightweight embedded HTTP micro-server that serves `nohesi_overtake.lua`
 /// to every connecting CSP client via `http://{ServerIP}:<port>/nohesi_overtake.lua`.
-/// Synthesize a crisp seamless 4.0s looping police siren (22050 Hz, 16-bit mono PCM WAV)
-/// alternating between classic highway patrol Wail and Yelp sweeps with subtle harmonics.
+/// Synthesize a realistic, soft seamless 4.4s police siren loop (22050 Hz, 16-bit mono PCM WAV)
+/// with smooth Whelen-style Wail + Yelp sweeps, gentle low-pass filtering (no harsh buzz),
+/// and a subtle air-reflection echo tail.
 pub fn generate_police_siren_wav() -> Vec<u8> {
     let sample_rate: u32 = 22_050;
-    let duration_sec: f32 = 4.0;
+    let duration_sec: f32 = 4.4;
     let num_samples = (sample_rate as f32 * duration_sec) as usize;
     let data_bytes = (num_samples * 2) as u32;
 
     let mut out = Vec::with_capacity(44 + data_bytes as usize);
-    // RIFF header
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
     out.extend_from_slice(b"WAVE");
-    // fmt chunk
     out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
-    out.extend_from_slice(&1u16.to_le_bytes()); // AudioFormat = PCM
-    out.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // ByteRate
-    out.extend_from_slice(&2u16.to_le_bytes()); // BlockAlign
-    out.extend_from_slice(&16u16.to_le_bytes()); // BitsPerSample
-    // data chunk
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_bytes.to_le_bytes());
 
     let mut phase: f32 = 0.0;
+    let mut lp_state: f32 = 0.0;
     let two_pi = std::f32::consts::TAU;
     let inv_sr = 1.0 / sample_rate as f32;
+    let delay_len = 2400usize; // ~109 ms subtle highway echo reflection
+    let mut dry_buf = vec![0.0f32; num_samples];
 
     for i in 0..num_samples {
         let t = i as f32 * inv_sr;
-        // First 2.5s: classic slow highway Wail (620..1280 Hz).
-        // Last 1.5s: urgent double-sweep Yelp (680..1460 Hz).
-        let freq = if t < 2.5 {
-            let p = t / 2.5;
-            let sweep = 0.5 - 0.5 * (p * two_pi).cos();
-            620.0 + sweep * 660.0
+        // Smooth organic Wail (0..2.8s) + softer Yelp (2.8..4.4s)
+        let freq = if t < 2.8 {
+            let p = t / 2.8;
+            let curve = (0.5 - 0.5 * (p * two_pi).cos()).powf(0.9);
+            580.0 + curve * 520.0
         } else {
-            let p = (t - 2.5) / 1.5;
-            let sweep = 0.5 - 0.5 * (p * 3.0 * two_pi).cos();
-            680.0 + sweep * 780.0
+            let p = (t - 2.8) / 1.6;
+            let curve = 0.5 - 0.5 * (p * 3.0 * two_pi).cos();
+            630.0 + curve * 540.0
         };
 
         phase += two_pi * freq * inv_sr;
@@ -241,12 +241,18 @@ pub fn generate_police_siren_wav() -> Vec<u8> {
             phase -= two_pi;
         }
 
-        // Rich cruiser horn timbre (fundamental + 2nd + 3rd harmonics, gently soft-clipped)
-        let raw = phase.sin() * 0.62 + (phase * 2.0).sin() * 0.24 + (phase * 3.0).sin() * 0.14;
-        let driven = (raw * 1.35).tanh();
+        // Warm electronic horn tone (predominantly fundamental, soft 2nd harmonic, no harsh distortion)
+        let raw = phase.sin() * 0.86 + (phase * 2.0).sin() * 0.14;
+        // 1-pole low-pass filter softens high-frequency harshness like real exterior air absorption
+        lp_state += 0.16 * (raw - lp_state);
+        dry_buf[i] = lp_state;
+    }
 
-        // Tiny crossfade at loop seam so looping has zero click
-        let fade_samples = 160usize;
+    for i in 0..num_samples {
+        let echo_idx = (i + num_samples - delay_len) % num_samples;
+        let sample = dry_buf[i] * 0.82 + dry_buf[echo_idx] * 0.18;
+
+        let fade_samples = 220usize;
         let env = if i < fade_samples {
             i as f32 / fade_samples as f32
         } else if i >= num_samples - fade_samples {
@@ -255,7 +261,8 @@ pub fn generate_police_siren_wav() -> Vec<u8> {
             1.0
         };
 
-        let pcm = (driven * env * 0.65 * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        let pcm = (sample * env * 0.36 * i16::MAX as f32)
+            .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
         out.extend_from_slice(&pcm.to_le_bytes());
     }
 
@@ -326,7 +333,7 @@ function script.update(dt)
         ensureSiren()
         if sirenPlayer then
             local t = math.max(0, math.min(1, 1.0 - activeUnitDist / 165.0))
-            local vol = (t ^ 1.35) * 0.55
+            local vol = (t ^ 1.85) * 0.13
             pcall(function()
                 sirenPlayer:setVolume(vol)
                 if sirenPlayer.setPitch then
@@ -590,8 +597,8 @@ mod tests {
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(&wav[12..16], b"fmt ");
         assert_eq!(&wav[36..40], b"data");
-        // 4.0s * 22050 Hz * 2 bytes/sample + 44 header = 176444 bytes
-        assert_eq!(wav.len(), 44 + 22_050 * 4 * 2);
+        // 4.4s * 22050 Hz * 2 bytes/sample + 44 header = 194084 bytes
+        assert_eq!(wav.len(), 44 + ((22_050.0_f32 * 4.4) as usize) * 2);
         // Ensure non-silent audio waveform
         assert!(wav[200..400].iter().any(|&b| b != 0));
     }

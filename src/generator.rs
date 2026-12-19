@@ -217,6 +217,20 @@ pub fn collect_required_cars(profile: &ServerProfile) -> Vec<String> {
             }
         }
     }
+    if profile.traffic.enabled && profile.traffic.police_enabled {
+        for cid in &profile.traffic.police_car_ids {
+            if !cid.trim().is_empty() {
+                set.insert(cid.trim().to_string());
+            }
+        }
+    }
+    if profile.traffic.enabled && profile.traffic.phantoms_enabled {
+        for cid in &profile.traffic.phantom_car_ids {
+            if !cid.trim().is_empty() {
+                set.insert(cid.trim().to_string());
+            }
+        }
+    }
     if set.is_empty() {
         set.insert("abarth500".to_string());
     }
@@ -540,29 +554,34 @@ pub fn generate_all_configs_with_cars(
             }
         }
 
-        // 2b. Optional plugin-driven Police pursuit units (chasing player with flashing strobes)
+        // 2b. Optional plugin-driven Police pursuit units (NFS intercept / cutoff / side-pin!)
         if profile.traffic.police_enabled {
-            let police_car_id = select_police_car_id(profile, installed_cars);
-            let police_skin_base = installed_cars
-                .iter()
-                .find(|c| c.id == police_car_id)
-                .and_then(|c| {
-                    c.skins
-                        .iter()
-                        .find(|sk| is_police_car_keyword(sk))
-                        .or_else(|| c.skins.first())
-                })
-                .map(|s| s.as_str())
-                .unwrap_or("00_default");
-            let use_custom_police_color = !is_police_car_keyword(&police_car_id)
-                && !is_police_car_keyword(police_skin_base);
-            let police_skin = if use_custom_police_color && !police_skin_base.contains("/ABAH") {
-                format!("{}/ABAH", police_skin_base)
+            let police_pool: Vec<String> = if !profile.traffic.police_car_ids.is_empty() {
+                profile.traffic.police_car_ids.clone()
             } else {
-                police_skin_base.to_string()
+                vec![select_police_car_id(profile, installed_cars)]
             };
-            let police_units = profile.traffic.police_count.clamp(1, 3);
+            let police_units = profile.traffic.police_count.clamp(1, 6);
             for i in 0..police_units {
+                let police_car_id = &police_pool[(i as usize) % police_pool.len()];
+                let police_skin_base = installed_cars
+                    .iter()
+                    .find(|c| &c.id == police_car_id)
+                    .and_then(|c| {
+                        c.skins
+                            .iter()
+                            .find(|sk| is_police_car_keyword(sk))
+                            .or_else(|| c.skins.first())
+                    })
+                    .map(|s| s.as_str())
+                    .unwrap_or("00_default");
+                let use_custom_police_color = !is_police_car_keyword(police_car_id)
+                    && !is_police_car_keyword(police_skin_base);
+                let police_skin = if use_custom_police_color && !police_skin_base.contains("/ABAH") {
+                    format!("{}/ABAH", police_skin_base)
+                } else {
+                    police_skin_base.to_string()
+                };
                 let reserved_guid = 76561199999100001u64 + i as u64;
                 entry_list.push_str(&format!(
                     "[CAR_{}]\nMODEL={}\nSKIN={}\nSPECTATOR_MODE=0\nDRIVERNAME=\nTEAM=\nGUID={}\nBALLAST=0\nRESTRICTOR=0\n\n",
@@ -576,8 +595,12 @@ pub fn generate_all_configs_with_cars(
 
         // 2c. Optional undercover Phantom patrol units blended into regular traffic!
         if profile.traffic.phantoms_enabled {
-            let phantom_pool = select_phantom_car_ids(profile, installed_cars);
-            let phantom_units = profile.traffic.phantom_count.clamp(1, 4);
+            let phantom_pool = if !profile.traffic.phantom_car_ids.is_empty() {
+                profile.traffic.phantom_car_ids.clone()
+            } else {
+                select_phantom_car_ids(profile, installed_cars)
+            };
+            let phantom_units = profile.traffic.phantom_count.clamp(1, 6);
             for i in 0..phantom_units {
                 let p_car_id = &phantom_pool[(i as usize) % phantom_pool.len()];
                 let p_skin_base = installed_cars
@@ -1180,7 +1203,7 @@ Weather: {weather_preset}
         "PhantomNamePrefix": "Phantom",
         "PoliceTriggerSpeedKph": 100.0,
         "PoliceTriggerDistanceMeters": 150.0,
-        "PoliceMaxSpeedKph": 275.0,
+        "PoliceMaxSpeedKph": 285.0,
         "MinSpeedKph": 135.0,
         "MaxSpeedKph": 260.0,
         "RespawnBehindMeters": 130.0,
@@ -1477,5 +1500,26 @@ mod tests {
         assert!(cfgs.street_racers_settings_json.contains("\"PhantomEnabled\": true"));
         assert!(cfgs.street_racers_settings_json.contains("\"PoliceTriggerSpeedKph\": 100.0"));
         assert!(cfgs.street_racers_settings_json.contains("\"Enabled\": false"));
+    }
+
+    #[test]
+    fn custom_police_and_phantom_cars_rotate_across_units() {
+        let mut profile = ServerProfile::default();
+        profile.traffic.police_enabled = true;
+        profile.traffic.police_count = 3;
+        profile.traffic.police_car_ids = vec!["my_cop_charger".into(), "my_cop_gtr".into()];
+        profile.traffic.phantoms_enabled = true;
+        profile.traffic.phantom_count = 2;
+        profile.traffic.phantom_car_ids = vec!["my_phantom_crown".into()];
+
+        let cfgs = generate_all_configs_with_cars(&profile, &[]);
+        assert_eq!(cfgs.police_session_ids.len(), 3);
+        assert_eq!(cfgs.phantom_session_ids.len(), 2);
+        assert!(cfgs.entry_list_ini.contains("MODEL=my_cop_charger"));
+        assert!(cfgs.entry_list_ini.contains("MODEL=my_cop_gtr"));
+        assert!(cfgs.entry_list_ini.contains("MODEL=my_phantom_crown"));
+        let req = collect_required_cars(&profile);
+        assert!(req.contains(&"my_cop_charger".to_string()));
+        assert!(req.contains(&"my_phantom_crown".to_string()));
     }
 }

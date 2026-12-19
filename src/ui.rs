@@ -967,16 +967,20 @@ impl AcLauncherApp {
             let keep_racers = self.profile.traffic.street_racers_enabled;
             let keep_police = self.profile.traffic.police_enabled;
             let keep_police_cnt = self.profile.traffic.police_count;
+            let keep_police_cars = self.profile.traffic.police_car_ids.clone();
             let keep_phantoms = self.profile.traffic.phantoms_enabled;
             let keep_phantom_cnt = self.profile.traffic.phantom_count;
+            let keep_phantom_cars = self.profile.traffic.phantom_car_ids.clone();
             self.profile.traffic = preset.config.clone();
             self.profile.traffic.auto_multilane_shashki = keep_multi;
             self.profile.traffic.variation_seed = keep_seed;
             self.profile.traffic.street_racers_enabled = keep_racers;
             self.profile.traffic.police_enabled = keep_police;
             self.profile.traffic.police_count = keep_police_cnt;
+            self.profile.traffic.police_car_ids = keep_police_cars;
             self.profile.traffic.phantoms_enabled = keep_phantoms;
             self.profile.traffic.phantom_count = keep_phantom_cnt;
+            self.profile.traffic.phantom_car_ids = keep_phantom_cars;
             self.profile.client_send_interval_hz = preset.recommended_send_hz;
             self.profile.engine = ServerEngine::AssettoServer;
             match apply_shutoko_exclusive_preset(&mut self.profile, &self.cars, &self.tracks, true)
@@ -997,16 +1001,20 @@ impl AcLauncherApp {
         let keep_colors = self.profile.traffic.randomize_ai_colors;
         let keep_police = self.profile.traffic.police_enabled;
         let keep_police_cnt = self.profile.traffic.police_count;
+        let keep_police_cars = self.profile.traffic.police_car_ids.clone();
         let keep_phantoms = self.profile.traffic.phantoms_enabled;
         let keep_phantom_cnt = self.profile.traffic.phantom_count;
+        let keep_phantom_cars = self.profile.traffic.phantom_car_ids.clone();
         self.profile.traffic = preset.config.clone();
         self.profile.traffic.selected_pack = keep_pack;
         self.profile.traffic.auto_multilane_shashki = keep_multi;
         self.profile.traffic.randomize_ai_colors = keep_colors;
         self.profile.traffic.police_enabled = keep_police;
         self.profile.traffic.police_count = keep_police_cnt;
+        self.profile.traffic.police_car_ids = keep_police_cars;
         self.profile.traffic.phantoms_enabled = keep_phantoms;
         self.profile.traffic.phantom_count = keep_phantom_cnt;
+        self.profile.traffic.phantom_car_ids = keep_phantom_cars;
         self.profile.client_send_interval_hz = preset.recommended_send_hz;
         self.profile.engine = ServerEngine::AssettoServer;
         self.set_status(format!("Preset: {}", preset.title), false);
@@ -1681,7 +1689,7 @@ impl AcLauncherApp {
                         if self.profile.traffic.police_enabled {
                             ui.add(
                                 egui::DragValue::new(&mut self.profile.traffic.police_count)
-                                    .range(1..=3)
+                                    .range(1..=6)
                                     .suffix(" units"),
                             );
                         }
@@ -1695,9 +1703,12 @@ impl AcLauncherApp {
                         if self.profile.traffic.phantoms_enabled {
                             ui.add(
                                 egui::DragValue::new(&mut self.profile.traffic.phantom_count)
-                                    .range(1..=4)
+                                    .range(1..=6)
                                     .suffix(" units"),
                             );
+                        }
+                        if ui.add(secondary_button("Pick Cars...", 24.0)).clicked() {
+                            self.active_tab = ActiveTab::MapsAndTraffic;
                         }
                         if self.profile.traffic.shutoko_only_strict
                             || self.profile.traffic.selected_pack
@@ -2527,7 +2538,7 @@ impl AcLauncherApp {
                         if self.profile.traffic.police_enabled {
                             ui.add(
                                 egui::DragValue::new(&mut self.profile.traffic.police_count)
-                                    .range(1..=3)
+                                    .range(1..=6)
                                     .suffix(" cops"),
                             );
                         }
@@ -2538,7 +2549,7 @@ impl AcLauncherApp {
                         if self.profile.traffic.phantoms_enabled {
                             ui.add(
                                 egui::DragValue::new(&mut self.profile.traffic.phantom_count)
-                                    .range(1..=4)
+                                    .range(1..=6)
                                     .suffix(" phantoms"),
                             );
                         }
@@ -2575,6 +2586,150 @@ impl AcLauncherApp {
                         });
                     }
                 });
+            });
+
+            ui.add_space(12.0);
+            card_frame(ui, Some("Police & Phantom Cars (NFS Pursuit)"), |ui| {
+                // Marked Police Units selector
+                let mut police_remove: Option<usize> = None;
+                settings_row(ui, "Police Cars", |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.profile.traffic.police_count)
+                            .range(1..=6)
+                            .suffix(" units"),
+                    );
+                    let mut picked_cop: Option<String> = None;
+                    egui::ComboBox::from_id_salt("add_police_car_combo")
+                        .selected_text("+ Add Police Car")
+                        .width(190.0)
+                        .show_ui(ui, |ui| {
+                            for c in &self.cars {
+                                let label = if crate::generator::is_police_car_keyword(&c.id)
+                                    || crate::generator::is_police_car_keyword(&c.name)
+                                {
+                                    format!("[Police] {}", c.name)
+                                } else {
+                                    c.name.clone()
+                                };
+                                if ui.selectable_label(false, label).clicked() {
+                                    picked_cop = Some(c.id.clone());
+                                }
+                            }
+                        });
+                    if let Some(cid) = picked_cop {
+                        if !self.profile.traffic.police_car_ids.contains(&cid) {
+                            self.profile.traffic.police_car_ids.push(cid);
+                            self.profile.traffic.police_enabled = true;
+                        }
+                    }
+                    if !self.profile.traffic.police_car_ids.is_empty()
+                        && ui.small_button("Reset Auto").clicked()
+                    {
+                        self.profile.traffic.police_car_ids.clear();
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if self.profile.traffic.police_car_ids.is_empty() {
+                        ui.label(
+                            egui::RichText::new("Auto-selects installed police mod or fast player car.")
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        );
+                    } else {
+                        for (idx, cid) in self.profile.traffic.police_car_ids.iter().enumerate() {
+                            let cname = self
+                                .cars
+                                .iter()
+                                .find(|c| &c.id == cid)
+                                .map(|c| c.name.as_str())
+                                .unwrap_or(cid.as_str());
+                            egui::Frame::NONE
+                                .fill(ACCENT_SOFT)
+                                .stroke(egui::Stroke::new(1.0_f32, ACCENT))
+                                .corner_radius(14.0)
+                                .inner_margin(egui::Margin::symmetric(10, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(cname).size(11.5).color(TEXT_PRIMARY));
+                                        if ui.add(egui::Button::new(egui::RichText::new("x").size(11.0).color(TEXT_SECONDARY)).frame(false)).clicked() {
+                                            police_remove = Some(idx);
+                                        }
+                                    });
+                                });
+                        }
+                    }
+                });
+                if let Some(idx) = police_remove {
+                    self.profile.traffic.police_car_ids.remove(idx);
+                }
+
+                row_divider(ui);
+
+                // Undercover Phantom Units selector
+                let mut phantom_remove: Option<usize> = None;
+                settings_row(ui, "Phantom Cars", |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.profile.traffic.phantom_count)
+                            .range(1..=6)
+                            .suffix(" units"),
+                    );
+                    let mut picked_ph: Option<String> = None;
+                    egui::ComboBox::from_id_salt("add_phantom_car_combo")
+                        .selected_text("+ Add Phantom Car")
+                        .width(190.0)
+                        .show_ui(ui, |ui| {
+                            for c in &self.cars {
+                                if ui.selectable_label(false, &c.name).clicked() {
+                                    picked_ph = Some(c.id.clone());
+                                }
+                            }
+                        });
+                    if let Some(cid) = picked_ph {
+                        if !self.profile.traffic.phantom_car_ids.contains(&cid) {
+                            self.profile.traffic.phantom_car_ids.push(cid);
+                            self.profile.traffic.phantoms_enabled = true;
+                        }
+                    }
+                    if !self.profile.traffic.phantom_car_ids.is_empty()
+                        && ui.small_button("Reset Auto").clicked()
+                    {
+                        self.profile.traffic.phantom_car_ids.clear();
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if self.profile.traffic.phantom_car_ids.is_empty() {
+                        ui.label(
+                            egui::RichText::new("Auto-selects ordinary civilian traffic cars (disguised until >100 km/h).")
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        );
+                    } else {
+                        for (idx, cid) in self.profile.traffic.phantom_car_ids.iter().enumerate() {
+                            let cname = self
+                                .cars
+                                .iter()
+                                .find(|c| &c.id == cid)
+                                .map(|c| c.name.as_str())
+                                .unwrap_or(cid.as_str());
+                            egui::Frame::NONE
+                                .fill(BG_CONTROL)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .corner_radius(14.0)
+                                .inner_margin(egui::Margin::symmetric(10, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(cname).size(11.5).color(TEXT_PRIMARY));
+                                        if ui.add(egui::Button::new(egui::RichText::new("x").size(11.0).color(TEXT_SECONDARY)).frame(false)).clicked() {
+                                            phantom_remove = Some(idx);
+                                        }
+                                    });
+                                });
+                        }
+                    }
+                });
+                if let Some(idx) = phantom_remove {
+                    self.profile.traffic.phantom_car_ids.remove(idx);
+                }
             });
 
             ui.add_space(12.0);

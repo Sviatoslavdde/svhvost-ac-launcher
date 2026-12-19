@@ -193,6 +193,12 @@ pub struct TrafficConfig {
     pub phantoms_enabled: bool,
     #[serde(default = "default_phantom_count")]
     pub phantom_count: u32,
+    /// Optional custom car IDs for marked Police units (empty = auto-pick police mod or fast car).
+    #[serde(default)]
+    pub police_car_ids: Vec<String>,
+    /// Optional custom car IDs for undercover Phantom units (empty = auto-pick civilian traffic sedans).
+    #[serde(default)]
+    pub phantom_car_ids: Vec<String>,
     /// Require installed Shutoko (SRP) traffic pack — never fall back to Kunos cars.
     #[serde(default)]
     pub shutoko_only_strict: bool,
@@ -275,6 +281,8 @@ impl Default for TrafficConfig {
             police_count: 2,
             phantoms_enabled: false,
             phantom_count: 2,
+            police_car_ids: Vec::new(),
+            phantom_car_ids: Vec::new(),
             shutoko_only_strict: false,
             variation_seed: 1,
         }

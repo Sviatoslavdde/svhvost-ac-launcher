@@ -20,7 +20,7 @@ Lightweight native Rust (`eframe`/`egui`) launcher for creating and hosting **As
   - Strict preset requiring an installed SRP Traffic Pack (no silent Kunos fallback).
   - Every spawned car gets a different skin + randomized CSP color (`/ABAH`).
   - Weighted rarity: passenger cars common, taxis uncommon, trucks & buses rare in right/middle lanes (`MaxOverbooking: 1`).
-  - Toggleable **Street Racers, Police & Undercover Phantoms (`StreetRacersPlugin.dll`)**: weaving JDM/SRP racers plus patrol **Police Units** and disguised civilian **Phantom** cars that cruise calmly in traffic until a player blasts past **`> 100 km/h`**, then ignite screen-edge & 3D red/blue emergency strobes with synthesized proximity siren audio (`/police_lights.lua` + `/siren.wav`) and pursue while respecting traffic.
+  - Toggleable **Street Racers, Police & Undercover Phantoms (`StreetRacersPlugin.dll`)**: weaving JDM/SRP racers plus NFS-style **Police Units** (1–6) and disguised **Phantom** cars (1–6) with **custom car selection**; they cruise calmly until you pass **`> 100 km/h`**, then use **`CutOff` / `SidePin` / `Intercept`** tactics (plus `BUSTED` if boxed in), screen-edge red/blue strobes, and soft filtered siren audio (`/police_lights.lua` + `/siren.wav`).
 - **No Hesi Rules & Photo Mode**:
   - Zero penalties, `LIMIT_LOCK_CONTROLS_TIME = 0`, no 80 km/h pit limiter, wrong way allowed, soft collisions, color change anywhere, F7 Free Cam, and Overtake HUD opt-in only (off by default).
 - **GitHub Auto-Updater (v0.4.0)**:

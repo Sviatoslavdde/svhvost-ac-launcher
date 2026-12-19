@@ -251,6 +251,8 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
     private readonly List<AiState> _trafficStates = [];
     private readonly List<int> _candidateNeighbors = [];
     private readonly Dictionary<int, PlayerPursuitState> _pursuits = [];
+    private readonly Dictionary<ACTcpClient, Queue<RacerRuntimeState>> _pendingMetaSync = [];
+    private readonly object _metaSyncLock = new();
     private readonly Dictionary<string, double> _leaderboard = new(StringComparer.OrdinalIgnoreCase);
 
     private long _lastTickMs;
@@ -478,6 +480,7 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
 
         _lastTickMs = _sessionManager.ServerTimeMilliseconds;
         _entryCarManager.ClientConnected += OnClientConnected;
+        _entryCarManager.ClientDisconnected += OnClientDisconnected;
 
         _lifetime.ApplicationStarted.Register(() =>
         {
@@ -610,10 +613,84 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
 
     private void OnClientConnected(ACTcpClient client, EventArgs args)
     {
-        foreach (var r in _racers)
+        // Do NOT send CarConnected / CSP packets here: AssettoServer fires ClientConnected
+        // inside TrySecureSlotAsync BEFORE HandshakeResponse is queued, which breaks the AC
+        // TCP handshake on rejoin when units are already spawned. Wait for FirstUpdateSent!
+        client.FirstUpdateSent += OnClientFirstUpdateSent;
+    }
+
+    private void OnClientFirstUpdateSent(ACTcpClient client, EventArgs args)
+    {
+        client.FirstUpdateSent -= OnClientFirstUpdateSent;
+        lock (_metaSyncLock)
         {
-            if (!r.Spawned) continue;
-            SendRacerMetaToClient(client, r);
+            var queue = new Queue<RacerRuntimeState>(_racers.Count);
+            foreach (var r in _racers)
+            {
+                if (r.Spawned) queue.Enqueue(r);
+            }
+            if (queue.Count > 0)
+            {
+                _pendingMetaSync[client] = queue;
+            }
+        }
+    }
+
+    private void OnClientDisconnected(ACTcpClient client, EventArgs args)
+    {
+        client.FirstUpdateSent -= OnClientFirstUpdateSent;
+        lock (_metaSyncLock)
+        {
+            _pendingMetaSync.Remove(client);
+        }
+        if (_pursuits.TryGetValue(client.SessionId, out var ps))
+        {
+            if (ps.Active && ps.ElapsedSec >= 2.0)
+            {
+                RecordBestTime(ps.Name, ps.ElapsedSec);
+            }
+            ps.Active = false;
+            ps.ElapsedSec = 0;
+            ps.Chasers = 0;
+            _stateDirty = true;
+        }
+    }
+
+    private void FlushPendingMetaSync()
+    {
+        const int MaxUnitsPerClientPerTick = 8; // <= 24 packets/tick, safely under 256 channel cap
+        lock (_metaSyncLock)
+        {
+            if (_pendingMetaSync.Count == 0) return;
+            List<ACTcpClient>? done = null;
+            foreach (var (client, queue) in _pendingMetaSync)
+            {
+                if (!client.IsConnected || client.IsDisconnectRequested)
+                {
+                    done ??= [];
+                    done.Add(client);
+                    continue;
+                }
+                if (!client.HasSentFirstUpdate) continue;
+
+                int sent = 0;
+                while (queue.Count > 0 && sent < MaxUnitsPerClientPerTick)
+                {
+                    var r = queue.Dequeue();
+                    if (!r.Spawned) continue;
+                    SendRacerMetaToClient(client, r);
+                    sent++;
+                }
+                if (queue.Count == 0)
+                {
+                    done ??= [];
+                    done.Add(client);
+                }
+            }
+            if (done != null)
+            {
+                foreach (var c in done) _pendingMetaSync.Remove(c);
+            }
         }
     }
 
@@ -704,6 +781,7 @@ public sealed class StreetRacersService : CriticalBackgroundService, IAssettoSer
         try
         {
             CollectPlayersAndTraffic();
+            FlushPendingMetaSync();
             if (_players.Count == 0) return;
 
             var primaryPlayer = _players[0];

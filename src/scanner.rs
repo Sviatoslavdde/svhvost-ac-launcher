@@ -448,6 +448,8 @@ fn acd_key(folder_name: &str) -> Vec<u8> {
 
 fn script_has_online_throttle_lock(src: &str) -> bool {
     src.contains("ACI_ENTITLEMENTS")
+        || src.contains("Luraph Obfuscator")
+        || src.contains("lura.ph")
         || (src.contains("onlineExtras") && (src.contains(".gas=0") || src.contains(".gas = 0")))
 }
 
@@ -579,6 +581,9 @@ mod tests {
         ));
         assert!(script_has_online_throttle_lock(
             "if ac.INIConfig.onlineExtras() == nil then ac.accessCarPhysics().gas=0 end"
+        ));
+        assert!(script_has_online_throttle_lock(
+            "-- This file was protected using Luraph Obfuscator v14.7 [https://lura.ph/]"
         ));
         assert!(!script_has_online_throttle_lock(
             "function script.update(dt) local rpm = car.rpm end"

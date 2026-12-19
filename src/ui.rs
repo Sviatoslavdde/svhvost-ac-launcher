@@ -452,7 +452,7 @@ impl AcLauncherApp {
             self.runner.push_log(
                 LogLevel::Warn,
                 format!(
-                    "Online throttle lock detected (ACI_ENTITLEMENTS): {}. These mods drive offline but force gas=0 on private/Radmin/LAN servers. Pick Kunos or unlocked mod cars instead.",
+                    "Online throttle lock detected (ACI_ENTITLEMENTS / Luraph DRM): {}. These mods drive offline or on official servers only and block throttle on private/Radmin/LAN servers. Pick Kunos or unlocked mod cars instead.",
                     locked_player_cars.join(", ")
                 ),
             );
@@ -1797,7 +1797,7 @@ impl AcLauncherApp {
                                             .color(if is_locked { AMBER } else { TEXT_PRIMARY }),
                                     )
                                     .on_hover_text(if is_locked {
-                                        "ACI_ENTITLEMENTS lock: works in single-player, zeroes throttle on private/Radmin/LAN servers."
+                                        "ACI_ENTITLEMENTS / Luraph DRM lock: works offline or on official servers only; blocks throttle on private/Radmin/LAN servers."
                                     } else {
                                         ""
                                     });
@@ -1825,7 +1825,7 @@ impl AcLauncherApp {
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(format!(
-                            "Warning: {} has an ACI_ENTITLEMENTS online lock (zero throttle on private/Radmin servers). Switch to Kunos or unlocked mods.",
+                            "Warning: {} has an ACI_ENTITLEMENTS / Luraph DRM lock (blocked on private/Radmin servers). Switch to Kunos or unlocked mods.",
                             locked_names.join(", ")
                         ))
                         .size(11.5)
@@ -1978,7 +1978,7 @@ impl AcLauncherApp {
                                 )
                                 .on_hover_text(if c.online_locked {
                                     format!(
-                                        "{}\nOnline-locked (ACI_ENTITLEMENTS): zeroes throttle on private/Radmin/LAN servers. Works offline only.",
+                                        "{}\nOnline-locked (ACI_ENTITLEMENTS / Luraph DRM): blocks throttle on private/Radmin/LAN servers. Works offline or on official servers only.",
                                         c.id
                                     )
                                 } else {

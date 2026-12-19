@@ -109,6 +109,7 @@ pub struct GeneratedConfigs {
     pub active_player_slots: u32,
     pub active_ai_slots: u32,
     pub street_racer_session_ids: Vec<u32>,
+    pub police_session_ids: Vec<u32>,
     pub street_racers_settings_json: String,
 }
 
@@ -221,6 +222,60 @@ pub fn collect_required_cars(profile: &ServerProfile) -> Vec<String> {
     set.into_iter().collect()
 }
 
+pub fn is_police_car_keyword(text: &str) -> bool {
+    let l = text.to_lowercase();
+    l.contains("police")
+        || l.contains("keisatsu")
+        || l.contains("patrol")
+        || l.contains("sheriff")
+        || l.contains("interceptor")
+        || l.contains("gendarmerie")
+        || l.contains("carabinieri")
+        || l.contains("polizei")
+}
+
+pub fn select_police_car_id(profile: &ServerProfile, installed_cars: &[CarInfo]) -> String {
+    if let Some(c) = installed_cars
+        .iter()
+        .find(|c| is_police_car_keyword(&c.id) || is_police_car_keyword(&c.name))
+    {
+        return c.id.clone();
+    }
+    if let Some(s) = profile
+        .car_slots
+        .iter()
+        .find(|s| is_police_car_keyword(&s.car_id) || is_police_car_keyword(&s.display_name))
+    {
+        return s.car_id.clone();
+    }
+    let fast_keywords = [
+        "charger", "mustang", "gtr", "skyline", "r34", "r33", "evo", "wrx", "impreza", "crown",
+    ];
+    if let Some(s) = profile.car_slots.iter().find(|s| {
+        !s.is_traffic
+            && fast_keywords
+                .iter()
+                .any(|k| s.car_id.to_lowercase().contains(k))
+    }) {
+        return s.car_id.clone();
+    }
+    if let Some(s) = profile
+        .car_slots
+        .iter()
+        .find(|s| !s.is_traffic && !s.car_id.trim().is_empty())
+    {
+        return s.car_id.clone();
+    }
+    if let Some(s) = profile
+        .car_slots
+        .iter()
+        .find(|s| s.role == TrafficRole::StreetRacer && !s.car_id.trim().is_empty())
+    {
+        return s.car_id.clone();
+    }
+    "ks_nissan_gtr".to_string()
+}
+
 pub fn generate_all_configs(profile: &ServerProfile) -> GeneratedConfigs {
     generate_all_configs_with_cars(profile, &[])
 }
@@ -314,9 +369,10 @@ pub fn generate_all_configs_with_cars(
         }
     }
 
-    // 2. AI Traffic slots (AI=fixed) + dedicated plugin-driven Street Racer slots (AI=none + reserved GUID)
+    // 2. AI Traffic slots (AI=fixed) + dedicated plugin-driven Street Racer & Police slots (AI=none + reserved GUID)
     let mut active_ai_slots: u32 = 0;
     let mut street_racer_session_ids: Vec<u32> = Vec::new();
+    let mut police_session_ids: Vec<u32> = Vec::new();
     let mut car_overrides: Vec<(String, TrafficRole)> = Vec::new();
     let mut seen_override_models: BTreeSet<String> = BTreeSet::new();
 
@@ -436,6 +492,40 @@ pub fn generate_all_configs_with_cars(
                     allocated += 1;
                     active_ai_slots += 1;
                 }
+            }
+        }
+
+        // 2b. Optional plugin-driven Police pursuit units (chasing player with flashing strobes)
+        if profile.traffic.police_enabled {
+            let police_car_id = select_police_car_id(profile, installed_cars);
+            let police_skin_base = installed_cars
+                .iter()
+                .find(|c| c.id == police_car_id)
+                .and_then(|c| {
+                    c.skins
+                        .iter()
+                        .find(|sk| is_police_car_keyword(sk))
+                        .or_else(|| c.skins.first())
+                })
+                .map(|s| s.as_str())
+                .unwrap_or("00_default");
+            let use_custom_police_color = !is_police_car_keyword(&police_car_id)
+                && !is_police_car_keyword(police_skin_base);
+            let police_skin = if use_custom_police_color && !police_skin_base.contains("/ABAH") {
+                format!("{}/ABAH", police_skin_base)
+            } else {
+                police_skin_base.to_string()
+            };
+            let police_units = profile.traffic.police_count.clamp(1, 3);
+            for i in 0..police_units {
+                let reserved_guid = 76561199999100001u64 + i as u64;
+                entry_list.push_str(&format!(
+                    "[CAR_{}]\nMODEL={}\nSKIN={}\nSPECTATOR_MODE=0\nDRIVERNAME=\nTEAM=\nGUID={}\nBALLAST=0\nRESTRICTOR=0\n\n",
+                    car_idx, police_car_id, police_skin, reserved_guid
+                ));
+                police_session_ids.push(car_idx);
+                car_idx += 1;
+                active_ai_slots += 1;
             }
         }
     }
@@ -698,11 +788,12 @@ WIND_VARIATION_DIRECTION=15
         y
     };
 
-    let enable_plugins_yaml = if !street_racer_session_ids.is_empty() {
-        "EnablePlugins:\n  - StreetRacersPlugin"
-    } else {
-        "EnablePlugins: []"
-    };
+    let enable_plugins_yaml =
+        if !street_racer_session_ids.is_empty() || !police_session_ids.is_empty() {
+            "EnablePlugins:\n  - StreetRacersPlugin"
+        } else {
+            "EnablePlugins: []"
+        };
 
     // 100% strict schema compatible with AssettoServer v0.0.54+
     let extra_cfg_yml = format!(
@@ -999,8 +1090,12 @@ Weather: {weather_preset}
         "Enabled": profile.traffic.street_racers_enabled && !street_racer_session_ids.is_empty(),
         "SlotSessionIds": street_racer_session_ids,
         "NamePrefix": "Street Racer",
+        "PoliceEnabled": profile.traffic.police_enabled && !police_session_ids.is_empty(),
+        "PoliceSessionIds": police_session_ids,
+        "PoliceNamePrefix": "Police Unit",
         "MinSpeedKph": 135.0,
         "MaxSpeedKph": 260.0,
+        "PoliceMaxSpeedKph": 275.0,
         "RespawnBehindMeters": 130.0,
         "MaxBehindMeters": 235.0,
         "MaxAheadMeters": 380.0,
@@ -1021,6 +1116,7 @@ Weather: {weather_preset}
         active_player_slots,
         active_ai_slots,
         street_racer_session_ids,
+        police_session_ids,
         street_racers_settings_json,
     }
 }
@@ -1063,9 +1159,9 @@ pub fn write_configs_to_server_dir_with_cars(
     fs::write(base.join("mods_manifest.json"), &generated.mods_manifest_json)
         .map_err(|e| format!("Failed to write mods_manifest.json: {}", e))?;
 
-    // Deploy / update StreetRacersPlugin when enabled
+    // Deploy / update StreetRacersPlugin when street racers OR police units are enabled
     let plugin_dir = base.join("plugins").join("StreetRacersPlugin");
-    if !generated.street_racer_session_ids.is_empty() {
+    if !generated.street_racer_session_ids.is_empty() || !generated.police_session_ids.is_empty() {
         fs::create_dir_all(&plugin_dir)
             .map_err(|e| format!("Failed to create StreetRacersPlugin folder: {}", e))?;
         fs::write(
@@ -1267,5 +1363,22 @@ mod tests {
         assert!(cfgs.entry_list_ini.contains("GUID=76561199999000001"));
         assert!(!cfgs.street_racer_session_ids.is_empty());
         assert!(cfgs.street_racers_settings_json.contains("\"Enabled\": true"));
+    }
+
+    #[test]
+    fn police_toggle_works_independently_of_street_racers() {
+        let mut profile = ServerProfile::default();
+        profile.traffic.street_racers_enabled = false;
+        profile.traffic.police_enabled = true;
+        profile.traffic.police_count = 2;
+
+        let cfgs = generate_all_configs_with_cars(&profile, &[]);
+        assert_eq!(cfgs.police_session_ids.len(), 2);
+        assert!(cfgs.street_racer_session_ids.is_empty());
+        assert!(cfgs.entry_list_ini.contains("GUID=76561199999100001"));
+        assert!(cfgs.entry_list_ini.contains("GUID=76561199999100002"));
+        assert!(cfgs.extra_cfg_yml.contains("EnablePlugins:\n  - StreetRacersPlugin"));
+        assert!(cfgs.street_racers_settings_json.contains("\"PoliceEnabled\": true"));
+        assert!(cfgs.street_racers_settings_json.contains("\"Enabled\": false"));
     }
 }

@@ -183,6 +183,11 @@ pub struct TrafficConfig {
     pub street_racer_pack_min: u32,
     #[serde(default = "default_racer_pack_max")]
     pub street_racer_pack_max: u32,
+    /// Spawn plugin-driven police pursuit units that chase the player with flashing strobes.
+    #[serde(default)]
+    pub police_enabled: bool,
+    #[serde(default = "default_police_count")]
+    pub police_count: u32,
     /// Require installed Shutoko (SRP) traffic pack — never fall back to Kunos cars.
     #[serde(default)]
     pub shutoko_only_strict: bool,
@@ -213,6 +218,10 @@ fn default_racer_pack_min() -> u32 {
 
 fn default_racer_pack_max() -> u32 {
     5
+}
+
+fn default_police_count() -> u32 {
+    2
 }
 
 fn default_seed() -> u64 {
@@ -253,6 +262,8 @@ impl Default for TrafficConfig {
             street_racer_interval: 175,
             street_racer_pack_min: 3,
             street_racer_pack_max: 5,
+            police_enabled: false,
+            police_count: 2,
             shutoko_only_strict: false,
             variation_seed: 1,
         }

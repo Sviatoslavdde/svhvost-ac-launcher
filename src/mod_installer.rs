@@ -547,8 +547,25 @@ pub fn sync_server_content_for_traffic(profile: &ServerProfile) -> Result<SyncRe
         spline_detail = detail;
     }
 
-    // 2. Sync selected cars (data.acd, data/, ui/ui_car.json)
-    for car_id in collect_required_cars(profile) {
+    // 2. Sync selected cars (data.acd, data/, ui/ui_car.json) + any dedicated police mod if enabled
+    let mut required_cars = collect_required_cars(profile);
+    if profile.traffic.police_enabled {
+        let cars_root = ac_root.join("content").join("cars");
+        if let Ok(entries) = fs::read_dir(&cars_root) {
+            for e in entries.flatten() {
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    let cid = e.file_name().to_string_lossy().to_string();
+                    if crate::generator::is_police_car_keyword(&cid)
+                        && !required_cars.iter().any(|x| x == &cid)
+                    {
+                        required_cars.push(cid);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for car_id in required_cars {
         let src_car = ac_root.join("content").join("cars").join(&car_id);
         if !src_car.is_dir() {
             continue;

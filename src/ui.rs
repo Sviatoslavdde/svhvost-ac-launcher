@@ -389,11 +389,11 @@ impl AcLauncherApp {
         let _ = save_last_profile(&self.profile);
         match write_configs_to_server_dir_with_cars(&self.profile, &self.cars) {
             Ok((cfg_dir, generated)) => {
-                let racer_info = if generated.street_racer_session_ids.is_empty() {
-                    "racers: off".to_string()
-                } else {
-                    format!("weaving racers: {}", generated.street_racer_session_ids.len())
-                };
+                let racer_info = format!(
+                    "racers: {}, police: {}",
+                    generated.street_racer_session_ids.len(),
+                    generated.police_session_ids.len()
+                );
                 self.runner.push_log(
                     LogLevel::System,
                     format!(
@@ -962,10 +962,14 @@ impl AcLauncherApp {
             let keep_multi = self.profile.traffic.auto_multilane_shashki;
             let keep_seed = self.profile.traffic.variation_seed;
             let keep_racers = self.profile.traffic.street_racers_enabled;
+            let keep_police = self.profile.traffic.police_enabled;
+            let keep_police_cnt = self.profile.traffic.police_count;
             self.profile.traffic = preset.config.clone();
             self.profile.traffic.auto_multilane_shashki = keep_multi;
             self.profile.traffic.variation_seed = keep_seed;
             self.profile.traffic.street_racers_enabled = keep_racers;
+            self.profile.traffic.police_enabled = keep_police;
+            self.profile.traffic.police_count = keep_police_cnt;
             self.profile.client_send_interval_hz = preset.recommended_send_hz;
             self.profile.engine = ServerEngine::AssettoServer;
             match apply_shutoko_exclusive_preset(&mut self.profile, &self.cars, &self.tracks, true)
@@ -984,10 +988,14 @@ impl AcLauncherApp {
         };
         let keep_multi = self.profile.traffic.auto_multilane_shashki;
         let keep_colors = self.profile.traffic.randomize_ai_colors;
+        let keep_police = self.profile.traffic.police_enabled;
+        let keep_police_cnt = self.profile.traffic.police_count;
         self.profile.traffic = preset.config.clone();
         self.profile.traffic.selected_pack = keep_pack;
         self.profile.traffic.auto_multilane_shashki = keep_multi;
         self.profile.traffic.randomize_ai_colors = keep_colors;
+        self.profile.traffic.police_enabled = keep_police;
+        self.profile.traffic.police_count = keep_police_cnt;
         self.profile.client_send_interval_hz = preset.recommended_send_hz;
         self.profile.engine = ServerEngine::AssettoServer;
         self.set_status(format!("Preset: {}", preset.title), false);
@@ -1649,15 +1657,27 @@ impl AcLauncherApp {
                         }
                     });
 
-                    // Street Racers & SRP Mix summary row
-                    if self.profile.traffic.shutoko_only_strict
-                        || self.profile.traffic.selected_pack == TrafficPackKind::ShutokoTrafficOnly
-                    {
-                        row_divider(ui);
-                        settings_row(ui, "SRP Mix", |ui| {
-                            if ui.add(secondary_button("Shuffle Crew", 26.0)).clicked() {
-                                self.reroll_shutoko_mix();
-                            }
+                    // Street Racers & Police row (Police toggle works on all maps with traffic!)
+                    row_divider(ui);
+                    settings_row(ui, "Pursuit & Racers", |ui| {
+                        ui.checkbox(
+                            &mut self.profile.traffic.police_enabled,
+                            "Police Chase",
+                        )
+                        .on_hover_text(
+                            "Plugin-driven patrol units with flashing lights that actively pursue you through traffic (auto-picks police mods or fast player cars).",
+                        );
+                        if self.profile.traffic.police_enabled {
+                            ui.add(
+                                egui::DragValue::new(&mut self.profile.traffic.police_count)
+                                    .range(1..=3)
+                                    .suffix(" units"),
+                            );
+                        }
+                        if self.profile.traffic.shutoko_only_strict
+                            || self.profile.traffic.selected_pack
+                                == TrafficPackKind::ShutokoTrafficOnly
+                        {
                             ui.checkbox(
                                 &mut self.profile.traffic.street_racers_enabled,
                                 "Weaving Racers",
@@ -1665,13 +1685,16 @@ impl AcLauncherApp {
                             .on_hover_text(
                                 "Solo or 3-5 car crew of tuned JDM/SRP cars that weave around traffic and respawn behind you.",
                             );
+                            if ui.add(secondary_button("Shuffle Crew", 26.0)).clicked() {
+                                self.reroll_shutoko_mix();
+                            }
                             ui.label(
                                 egui::RichText::new(summarize_traffic_roles(&self.profile.car_slots))
                                     .size(11.5)
                                     .color(TEXT_SECONDARY),
                             );
-                        });
-                    }
+                        }
+                    });
                 }
 
                 row_divider(ui);
@@ -2472,6 +2495,17 @@ impl AcLauncherApp {
                             &mut self.profile.traffic.street_racers_enabled,
                             "Weaving street racers (plugin)",
                         );
+                        ui.checkbox(
+                            &mut self.profile.traffic.police_enabled,
+                            "Police chase units (plugin)",
+                        );
+                        if self.profile.traffic.police_enabled {
+                            ui.add(
+                                egui::DragValue::new(&mut self.profile.traffic.police_count)
+                                    .range(1..=3)
+                                    .suffix(" cops"),
+                            );
+                        }
                     });
 
                     if self.profile.traffic.street_racers_enabled {

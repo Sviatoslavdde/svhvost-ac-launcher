@@ -62,7 +62,11 @@ pub fn discover_track_splines(track_root: &Path, preferred_layout: &str) -> Disc
     }
 
     walk_for_splines(track_root, &mut found, 0);
+    sort_discovered_for_layout(&mut found, preferred_layout);
+    found
+}
 
+fn sort_discovered_for_layout(found: &mut DiscoveredTrackSplines, preferred_layout: &str) {
     let layout_lower = preferred_layout.trim().to_lowercase();
     let score_path = |p: &PathBuf| -> u8 {
         let s = p.to_string_lossy().to_lowercase();
@@ -81,8 +85,6 @@ pub fn discover_track_splines(track_root: &Path, preferred_layout: &str) -> Disc
     found.fast_lane_files.sort_by_key(&score_path);
     found.traffic_json_files.sort_by_key(&score_path);
     found.other_ai_files.sort_by_key(&score_path);
-
-    found
 }
 
 fn walk_for_splines(dir: &Path, out: &mut DiscoveredTrackSplines, depth: u32) {
@@ -93,26 +95,45 @@ fn walk_for_splines(dir: &Path, out: &mut DiscoveredTrackSplines, depth: u32) {
         return;
     };
     for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
             let name = entry.file_name().to_string_lossy().to_lowercase();
-            // Skip texture/skin heavy folders to keep scanning ultra fast
-            if name == "skins" || name == "ui" || name == "sfx" {
+            // Skip asset-heavy folders that never contain AI traffic splines
+            if matches!(
+                name.as_str(),
+                "skins"
+                    | "ui"
+                    | "sfx"
+                    | "texture"
+                    | "textures"
+                    | "animations"
+                    | "cameras"
+                    | "extension"
+                    | "ghosts"
+                    | "replays"
+                    | "templates"
+                    | "kn5"
+                    | "preview"
+            ) {
                 continue;
             }
-            walk_for_splines(&p, out, depth + 1);
-        } else if p.is_file() {
+            walk_for_splines(&entry.path(), out, depth + 1);
+        } else if ft.is_file() {
             let name = entry.file_name().to_string_lossy().to_lowercase();
             if name == "fast_lane.aip" || name.ends_with(".aip") {
-                out.aip_files.push(p);
-            } else if (name.starts_with("fast_lane") && (name.ends_with(".ai") || name.ends_with(".ai.candidate")))
+                out.aip_files.push(entry.path());
+            } else if (name.starts_with("fast_lane")
+                && (name.ends_with(".ai") || name.ends_with(".ai.candidate")))
                 || name == "fast_lane.ai"
             {
-                out.fast_lane_files.push(p);
-            } else if name == "traffic.json" || (name.contains("traffic") && name.ends_with(".json")) {
-                out.traffic_json_files.push(p);
+                out.fast_lane_files.push(entry.path());
+            } else if name == "traffic.json" || (name.contains("traffic") && name.ends_with(".json"))
+            {
+                out.traffic_json_files.push(entry.path());
             } else if name.ends_with(".ai") || name.ends_with(".ai.candidate") {
-                out.other_ai_files.push(p);
+                out.other_ai_files.push(entry.path());
             }
         }
     }

@@ -1,5 +1,5 @@
 use crate::models::{CarInfo, TrackInfo, TrackLayout};
-use crate::spline_builder::discover_track_splines;
+use crate::spline_builder::{discover_track_splines, TrackSplineSource};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -140,7 +140,11 @@ pub fn parse_ac_json(raw: &str) -> Option<Value> {
     serde_json::from_str::<Value>(&out).ok()
 }
 
-fn parse_track_layout_json(json_path: &Path, layout_id: String, track_root: &Path) -> TrackLayout {
+fn parse_track_layout_json(
+    json_path: &Path,
+    layout_id: String,
+    spline_source: TrackSplineSource,
+) -> TrackLayout {
     let mut name = if layout_id.is_empty() {
         "Default".to_string()
     } else {
@@ -171,16 +175,13 @@ fn parse_track_layout_json(json_path: &Path, layout_id: String, track_root: &Pat
         }
     }
 
-    let discovered = discover_track_splines(track_root, &layout_id);
-    let src = discovered.best_source();
-
     TrackLayout {
         id: layout_id,
         name,
         pitboxes,
         length,
-        has_ai_spline: src.has_traffic(),
-        spline_badge: src.badge().to_string(),
+        has_ai_spline: spline_source.has_traffic(),
+        spline_badge: spline_source.badge().to_string(),
     }
 }
 
@@ -209,6 +210,8 @@ pub fn scan_tracks(ac_root: &Path) -> Vec<TrackInfo> {
         let mut layouts = Vec::new();
         let mut track_name = track_id.clone();
         let mut country = String::new();
+        // Walk each track directory once instead of once per layout.
+        let track_spline_source = discover_track_splines(&track_path, "").best_source();
 
         if root_json.is_file() {
             if let Ok(raw) = fs::read_to_string(&root_json) {
@@ -223,7 +226,11 @@ pub fn scan_tracks(ac_root: &Path) -> Vec<TrackInfo> {
                     }
                 }
             }
-            layouts.push(parse_track_layout_json(&root_json, String::new(), &track_path));
+            layouts.push(parse_track_layout_json(
+                &root_json,
+                String::new(),
+                track_spline_source,
+            ));
         } else if ui_dir.is_dir() {
             if let Ok(sub_entries) = fs::read_dir(&ui_dir) {
                 for sub in sub_entries.flatten() {
@@ -243,7 +250,11 @@ pub fn scan_tracks(ac_root: &Path) -> Vec<TrackInfo> {
                                 }
                             }
                         }
-                        layouts.push(parse_track_layout_json(&layout_json, layout_id, &track_path));
+                        layouts.push(parse_track_layout_json(
+                            &layout_json,
+                            layout_id,
+                            track_spline_source,
+                        ));
                     }
                 }
             }
@@ -258,17 +269,16 @@ pub fn scan_tracks(ac_root: &Path) -> Vec<TrackInfo> {
         }
 
         if layouts.is_empty() {
-            let src = discover_track_splines(&track_path, "").best_source();
             layouts.push(TrackLayout {
                 id: String::new(),
                 name: "Default".into(),
                 pitboxes: 24,
                 length: String::new(),
-                has_ai_spline: src.has_traffic(),
-                spline_badge: src.badge().to_string(),
+                has_ai_spline: track_spline_source.has_traffic(),
+                spline_badge: track_spline_source.badge().to_string(),
             });
         } else {
-            layouts.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            layouts.sort_by_cached_key(|a| a.name.to_lowercase());
         }
 
         tracks.push(TrackInfo {
@@ -279,7 +289,7 @@ pub fn scan_tracks(ac_root: &Path) -> Vec<TrackInfo> {
         });
     }
 
-    tracks.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    tracks.sort_by_cached_key(|a| a.name.to_lowercase());
     tracks
 }
 
@@ -336,7 +346,7 @@ pub fn scan_cars(ac_root: &Path) -> Vec<CarInfo> {
         let skins_dir = car_path.join("skins");
         if let Ok(skin_entries) = fs::read_dir(&skins_dir) {
             for s in skin_entries.flatten() {
-                if s.path().is_dir() {
+                if s.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
                     skins.push(s.file_name().to_string_lossy().to_string());
                 }
             }
@@ -353,7 +363,7 @@ pub fn scan_cars(ac_root: &Path) -> Vec<CarInfo> {
         });
     }
 
-    cars.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    cars.sort_by_cached_key(|a| a.name.to_lowercase());
     cars
 }
 

@@ -1,11 +1,3 @@
-use std::process::Command;
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 #[derive(Debug, Clone)]
 pub struct HardwareSpec {
     pub cpu_name: String,
@@ -207,26 +199,74 @@ fn compute_affinity_strategy(topo: &CpuTopology) -> (usize, usize, String) {
 fn detect_cpu_name() -> String {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("reg");
-        cmd.args([
-            "query",
-            r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0",
-            "/v",
-            "ProcessorNameString",
-        ]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        if let Ok(out) = cmd.output() {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                for line in text.lines() {
-                    if line.contains("ProcessorNameString") {
-                        if let Some(idx) = line.find("REG_SZ") {
-                            let val = line[idx + 6..].trim();
-                            if !val.is_empty() {
-                                return val.to_string();
-                            }
-                        }
-                    }
+        const HKEY_LOCAL_MACHINE: isize = (0x8000_0002u32 as i32) as isize;
+        const KEY_READ: u32 = 0x20019;
+        const REG_SZ: u32 = 1;
+        const ERROR_SUCCESS: i32 = 0;
+
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn RegOpenKeyExW(
+                hKey: *mut core::ffi::c_void,
+                lpSubKey: *const u16,
+                ulOptions: u32,
+                samDesired: u32,
+                phkResult: *mut *mut core::ffi::c_void,
+            ) -> i32;
+            fn RegQueryValueExW(
+                hKey: *mut core::ffi::c_void,
+                lpValueName: *const u16,
+                lpReserved: *mut u32,
+                lpType: *mut u32,
+                lpData: *mut u8,
+                lpcbData: *mut u32,
+            ) -> i32;
+            fn RegCloseKey(hKey: *mut core::ffi::c_void) -> i32;
+        }
+
+        let subkey: Vec<u16> = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let value_name: Vec<u16> = "ProcessorNameString"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut hkey: *mut core::ffi::c_void = std::ptr::null_mut();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE as *mut core::ffi::c_void,
+                subkey.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if status == ERROR_SUCCESS && !hkey.is_null() {
+            let mut val_type: u32 = 0;
+            let mut buf_bytes: [u16; 256] = [0u16; 256];
+            let mut data_len: u32 = (buf_bytes.len() * std::mem::size_of::<u16>()) as u32;
+            let q = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    value_name.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut val_type,
+                    buf_bytes.as_mut_ptr() as *mut u8,
+                    &mut data_len,
+                )
+            };
+            unsafe {
+                RegCloseKey(hkey);
+            }
+            if q == ERROR_SUCCESS && val_type == REG_SZ && data_len >= 2 {
+                let u16_len = (data_len as usize / 2).min(buf_bytes.len());
+                let slice = &buf_bytes[..u16_len];
+                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                let name = String::from_utf16_lossy(&slice[..end]).trim().to_string();
+                if !name.is_empty() {
+                    return name;
                 }
             }
         }
@@ -559,6 +599,8 @@ mod tests {
         assert!(hw.logical_threads >= 1);
         assert!(hw.total_ram_gb > 0.5);
         assert!(hw.target_affinity_mask != 0);
+        #[cfg(windows)]
+        assert_ne!(hw.cpu_name, "Unknown CPU");
         let rec = hw.recommend();
         assert!(!rec.preset_id.is_empty());
         println!(

@@ -27,11 +27,13 @@ use crate::runner::{LogLevel, ServerRunner};
 use crate::scanner::{detect_ac_directory, detect_server_directory, scan_cars, scan_tracks};
 use crate::traffic_packs::{
     apply_shutoko_exclusive_preset, apply_traffic_pack_to_profile, check_shutoko_traffic_installed,
-    summarize_traffic_roles, TrafficPackKind,
+    summarize_traffic_roles, ShutokoInstallStatus, TrafficPackKind,
 };
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -110,6 +112,11 @@ pub struct AcLauncherApp {
     network_info: SharedNetworkInfo,
     hardware: HardwareSpec,
     logo_texture: Option<egui::TextureHandle>,
+    cached_srp_status: ShutokoInstallStatus,
+    pending_scan: Arc<Mutex<Option<(Vec<TrackInfo>, Vec<CarInfo>, String)>>>,
+    scanning_ac: Arc<AtomicBool>,
+    pending_dotnet: Arc<Mutex<Option<Option<String>>>>,
+    auto_ip_synced: bool,
 }
 
 impl AcLauncherApp {
@@ -134,6 +141,26 @@ impl AcLauncherApp {
             }
         }
 
+        let pending_scan = Arc::new(Mutex::new(None));
+        let scanning_ac = Arc::new(AtomicBool::new(false));
+        let pending_dotnet = Arc::new(Mutex::new(None));
+
+        // Probe .NET 8 runtime on a background thread so Frame 1 never blocks.
+        {
+            let pd = Arc::clone(&pending_dotnet);
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let ver = detect_dotnet_version();
+                if let Ok(mut g) = pd.lock() {
+                    *g = Some(ver);
+                }
+                ctx.request_repaint();
+            });
+        }
+
+        let auto_ip_synced = !profile.photo_friends.public_ip.trim().is_empty()
+            && profile.photo_friends.public_ip.trim() != "127.0.0.1";
+
         let mut app = Self {
             profile,
             active_tab: ActiveTab::Launch,
@@ -152,85 +179,141 @@ impl AcLauncherApp {
             download_state: new_download_state(),
             direct_mod_url: String::new(),
             recent_installs: Vec::new(),
-            dotnet_info: detect_dotnet_version(),
+            dotnet_info: None,
             auto_sync_before_start: true,
-            network_info: detect_network_async(),
+            network_info: detect_network_async(Some(cc.egui_ctx.clone())),
             hardware: detect_hardware(),
             logo_texture: {
                 let raw = include_bytes!("../assets/icon_64.rgba");
                 let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], raw);
                 Some(cc.egui_ctx.load_texture("brand_logo", img, egui::TextureOptions::LINEAR))
             },
+            cached_srp_status: ShutokoInstallStatus::default(),
+            pending_scan,
+            scanning_ac,
+            pending_dotnet,
+            auto_ip_synced,
         };
 
-        if app.profile.photo_friends.public_ip.trim().is_empty()
-            || app.profile.photo_friends.public_ip.trim() == "127.0.0.1"
-        {
-            if let Ok(net) = app.network_info.lock() {
-                let best = net.best_friend_ip();
-                if best != "127.0.0.1" {
-                    app.profile.photo_friends.public_ip = best;
-                }
-            }
-        }
-
-        app.rescan_ac_content();
+        // Scan AC tracks & cars asynchronously so the window opens immediately.
+        app.start_rescan_async(&cc.egui_ctx);
         app
     }
 
-    fn rescan_ac_content(&mut self) {
-        let ac_dir = self.profile.ac_root_dir.trim();
+    fn start_rescan_async(&mut self, ctx: &egui::Context) {
+        let ac_dir = self.profile.ac_root_dir.trim().to_string();
         if ac_dir.is_empty() {
             self.tracks.clear();
             self.cars.clear();
+            self.cached_srp_status = ShutokoInstallStatus::default();
             return;
         }
-        let path = Path::new(ac_dir);
+        let path = PathBuf::from(&ac_dir);
+        if !path.is_dir() {
+            self.set_status(format!("Assetto Corsa folder not found: {}", ac_dir), true);
+            return;
+        }
+        if self.scanning_ac.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let ps = Arc::clone(&self.pending_scan);
+        let flag = Arc::clone(&self.scanning_ac);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let tracks = scan_tracks(&path);
+            let cars = scan_cars(&path);
+            if let Ok(mut g) = ps.lock() {
+                *g = Some((tracks, cars, ac_dir));
+            }
+            flag.store(false, Ordering::SeqCst);
+            ctx.request_repaint();
+        });
+    }
+
+    fn apply_scanned_content(&mut self, tracks: Vec<TrackInfo>, cars: Vec<CarInfo>) {
+        self.tracks = tracks;
+        self.cars = cars;
+        self.cached_srp_status = check_shutoko_traffic_installed(&self.cars, &self.tracks);
+
+        if !self.tracks.is_empty() && !self.tracks.iter().any(|t| t.id == self.profile.track_id) {
+            let picked = self
+                .tracks
+                .iter()
+                .find(|t| t.has_any_ai_spline())
+                .or_else(|| self.tracks.first());
+            if let Some(tr) = picked {
+                self.profile.track_id = tr.id.clone();
+                self.profile.track_layout = tr
+                    .layouts
+                    .iter()
+                    .find(|l| l.has_ai_spline)
+                    .or_else(|| tr.layouts.first())
+                    .map(|l| l.id.clone())
+                    .unwrap_or_default();
+            }
+        }
+
+        if !self.cars.is_empty() {
+            let has_valid_traffic = self
+                .profile
+                .car_slots
+                .iter()
+                .filter(|s| s.is_traffic)
+                .any(|s| self.cars.iter().any(|c| c.id == s.car_id));
+            if !has_valid_traffic {
+                let pack = self.profile.traffic.selected_pack;
+                let _ = apply_traffic_pack_to_profile(&mut self.profile, pack, &self.cars);
+            }
+        }
+
+        self.set_status(
+            format!(
+                "Loaded {} tracks and {} cars.",
+                self.tracks.len(),
+                self.cars.len()
+            ),
+            false,
+        );
+    }
+
+    fn poll_background_startup(&mut self) {
+        if let Ok(mut g) = self.pending_dotnet.lock() {
+            if let Some(ver) = g.take() {
+                self.dotnet_info = ver;
+            }
+        }
+        let scan_done = self.pending_scan.lock().ok().and_then(|mut g| g.take());
+        if let Some((tracks, cars, scanned_dir)) = scan_done {
+            if scanned_dir == self.profile.ac_root_dir.trim() {
+                self.apply_scanned_content(tracks, cars);
+            }
+        }
+        if !self.auto_ip_synced {
+            if let Ok(net) = self.network_info.lock() {
+                let best = net.best_friend_ip();
+                if best != "127.0.0.1" {
+                    self.profile.photo_friends.public_ip = best;
+                    self.auto_ip_synced = true;
+                } else if net.local_ready && !net.fetching_public {
+                    self.auto_ip_synced = true;
+                }
+            }
+        }
+    }
+
+    fn rescan_ac_content(&mut self) {
+        let ac_dir = self.profile.ac_root_dir.trim().to_string();
+        if ac_dir.is_empty() {
+            self.tracks.clear();
+            self.cars.clear();
+            self.cached_srp_status = ShutokoInstallStatus::default();
+            return;
+        }
+        let path = Path::new(&ac_dir);
         if path.is_dir() {
-            self.tracks = scan_tracks(path);
-            self.cars = scan_cars(path);
-
-            if !self.tracks.is_empty()
-                && !self.tracks.iter().any(|t| t.id == self.profile.track_id)
-            {
-                let picked = self
-                    .tracks
-                    .iter()
-                    .find(|t| t.has_any_ai_spline())
-                    .or_else(|| self.tracks.first());
-                if let Some(tr) = picked {
-                    self.profile.track_id = tr.id.clone();
-                    self.profile.track_layout = tr
-                        .layouts
-                        .iter()
-                        .find(|l| l.has_ai_spline)
-                        .or_else(|| tr.layouts.first())
-                        .map(|l| l.id.clone())
-                        .unwrap_or_default();
-                }
-            }
-
-            if !self.cars.is_empty() {
-                let has_valid_traffic = self
-                    .profile
-                    .car_slots
-                    .iter()
-                    .filter(|s| s.is_traffic)
-                    .any(|s| self.cars.iter().any(|c| c.id == s.car_id));
-                if !has_valid_traffic {
-                    let pack = self.profile.traffic.selected_pack;
-                    let _ = apply_traffic_pack_to_profile(&mut self.profile, pack, &self.cars);
-                }
-            }
-
-            self.set_status(
-                format!(
-                    "Loaded {} tracks and {} cars.",
-                    self.tracks.len(),
-                    self.cars.len()
-                ),
-                false,
-            );
+            let tracks = scan_tracks(path);
+            let cars = scan_cars(path);
+            self.apply_scanned_content(tracks, cars);
         } else {
             self.set_status(format!("Assetto Corsa folder not found: {}", ac_dir), true);
         }
@@ -665,9 +748,8 @@ impl AcLauncherApp {
 
     fn try_apply_traffic_preset(&mut self, preset: &TrafficPreset) {
         if preset.id == "shutoko_exclusive" || preset.config.shutoko_only_strict {
-            let srp = check_shutoko_traffic_installed(&self.cars, &self.tracks);
-            if !srp.is_traffic_ready() {
-                self.set_status(srp.missing_reason(), true);
+            if !self.cached_srp_status.is_traffic_ready() {
+                self.set_status(self.cached_srp_status.missing_reason(), true);
                 return;
             }
             let keep_multi = self.profile.traffic.auto_multilane_shashki;
@@ -742,7 +824,7 @@ impl AcLauncherApp {
             .into_iter()
             .find(|p| p.id == "shutoko_exclusive")
         {
-            if check_shutoko_traffic_installed(&self.cars, &self.tracks).is_traffic_ready() {
+            if self.cached_srp_status.is_traffic_ready() {
                 self.profile.traffic = srp_preset.config;
                 self.profile.client_send_interval_hz = srp_preset.recommended_send_hz;
                 apply_shutoko_exclusive_preset(&mut self.profile, &self.cars, &self.tracks, true)
@@ -1249,7 +1331,7 @@ impl AcLauncherApp {
                 row_divider(ui);
 
                 // Row: AI Traffic pack
-                let srp_status = check_shutoko_traffic_installed(&self.cars, &self.tracks);
+                let srp_status = self.cached_srp_status.clone();
                 settings_row(ui, "AI Traffic", |ui| {
                     if self.profile.traffic.enabled {
                         let mut picked_pack: Option<TrafficPackKind> = None;
@@ -1569,7 +1651,7 @@ impl AcLauncherApp {
 
             // Right: Selected slots on server
             card_frame(&mut cols[1], Some("Server Car Slots"), |ui| {
-                let srp_status = check_shutoko_traffic_installed(&self.cars, &self.tracks);
+                let srp_status = self.cached_srp_status.clone();
                 let mut picked_pack: Option<TrafficPackKind> = None;
                 ui.horizontal_wrapped(|ui| {
                     egui::ComboBox::from_id_salt("mods_pack_combo")
@@ -1798,7 +1880,7 @@ impl AcLauncherApp {
             self.draw_active_download_strip(ui);
 
             // Shutoko Hub Card
-            let srp_status = check_shutoko_traffic_installed(&self.cars, &self.tracks);
+            let srp_status = self.cached_srp_status.clone();
             card_frame(ui, Some("Shutoko Revival Project (SRP) Hub"), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     status_pill(
@@ -1866,7 +1948,7 @@ impl AcLauncherApp {
                 let tracks: Vec<TrackInfo> = self
                     .tracks
                     .iter()
-                    .filter(|t| (!self.only_ai_tracks || t.has_any_ai_spline()))
+                    .filter(|t| !self.only_ai_tracks || t.has_any_ai_spline())
                     .filter(|t| {
                         q.is_empty()
                             || t.name.to_lowercase().contains(&q)
@@ -2816,6 +2898,7 @@ impl AcLauncherApp {
 
 impl eframe::App for AcLauncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_background_startup();
         self.poll_downloads();
 
         let dropped_paths: Vec<PathBuf> = ctx.input(|i| {

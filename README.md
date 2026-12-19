@@ -23,8 +23,12 @@ Lightweight native Rust (`eframe`/`egui`) launcher for creating and hosting **As
   - Toggleable **Street Racers plugin (`StreetRacersPlugin.dll`)**: solo or 3-5 car crew of tuned JDM/SRP cars that **actively weave between lanes around traffic**, stay near your pace, and **respawn behind you** if left behind.
 - **No Hesi Rules & Photo Mode**:
   - Zero penalties, `LIMIT_LOCK_CONTROLS_TIME = 0`, no 80 km/h pit limiter, wrong way allowed, soft collisions, color change anywhere, F7 Free Cam, and Overtake HUD opt-in only (off by default).
+- **Instant Startup & Hardware Optimization (v0.3.0)**:
+  - Zero subprocess spawns on startup: native Win32 Registry, `GetAdaptersAddresses`, `GetLogicalProcessorInformationEx`, and filesystem `.NET 8` detection.
+  - Non-blocking background AC track/car scan (single pass per track) and cached SRP status so the window opens immediately.
+  - Pins `AssettoServer.exe` to E-cores (or trailing threads) with `Below Normal` priority and shows a **Recommended for Your PC** preset.
 - **Classic Windows Setup Installer**:
-  - Built with **NSIS** as a standard native Windows Setup Wizard (`dist/AC-Server-Launcher-Setup.exe`) with Start Menu & Desktop shortcuts, Add/Remove Programs registration, and `Uninstall.exe`.
+  - Built with **NSIS** using fast non-solid `zlib` compression for near-instant launch, install, and uninstall (`dist/AC-Server-Launcher-Setup.exe`) with Start Menu & Desktop shortcuts, Add/Remove Programs registration, and `Uninstall.exe`.
 
 ## Deliverables (after build)
 

@@ -109,7 +109,7 @@ pub fn new_download_state() -> SharedDownloadState {
 
 fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
-        .user_agent("AC-Server-Launcher-Rust/0.2")
+        .user_agent("AC-Server-Launcher-Rust/0.3")
         .build()
         .into()
 }
@@ -350,7 +350,31 @@ pub fn start_download_and_install_url(
 }
 
 /// Check if .NET 8+ runtime is available on Windows (needed for AssettoServer.exe).
+/// Checks the standard filesystem install paths first (<1 ms, zero subprocess spawn),
+/// falling back to `dotnet --list-runtimes` only for custom install locations.
 pub fn detect_dotnet_version() -> Option<String> {
+    let default_dirs = [
+        r"C:\Program Files\dotnet\shared\Microsoft.AspNetCore.App",
+        r"C:\Program Files (x86)\dotnet\shared\Microsoft.AspNetCore.App",
+    ];
+    for dir in default_dirs {
+        let aspnet_dir = Path::new(dir);
+        if let Ok(entries) = fs::read_dir(aspnet_dir) {
+            let mut best: Option<String> = None;
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with("8.") {
+                    if best.as_deref().map_or(true, |b| name.as_str() > b) {
+                        best = Some(name);
+                    }
+                }
+            }
+            if let Some(ver) = best {
+                return Some(format!("Microsoft.AspNetCore.App {}", ver));
+            }
+        }
+    }
+
     let mut cmd = Command::new("dotnet");
     cmd.arg("--list-runtimes");
     #[cfg(windows)]
@@ -366,17 +390,6 @@ pub fn detect_dotnet_version() -> Option<String> {
                         return Some(format!("{} {}", parts[0], parts[1]));
                     }
                 }
-            }
-        }
-    }
-
-    // Fallback: check default install path in case PATH hasn't been refreshed yet
-    let aspnet_dir = Path::new(r"C:\Program Files\dotnet\shared\Microsoft.AspNetCore.App");
-    if let Ok(entries) = fs::read_dir(aspnet_dir) {
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with("8.") {
-                return Some(format!("Microsoft.AspNetCore.App {}", name));
             }
         }
     }
